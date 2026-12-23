@@ -3,6 +3,7 @@
   "version": "0.1.0",
   "description": "4계절 감자 데스크톱 로컬 AI 에이전트 (Electron + Ollama + MCP)",
   "private": true,
+  "license": "MIT",
   "main": "./out/main/index.js",
   "scripts": {
     "dev": "electron-vite dev",

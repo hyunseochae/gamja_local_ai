@@ -138,3 +138,7 @@ npm run typecheck    # 타입 검사
 감자 그림은 `assets/potato/{계절}.png` 입니다. 바꾸려면 원본 사진을 `assets/potato/originals/` 에 두고 [scripts/make-cutouts.py](scripts/make-cutouts.py) 로 투명 PNG 를 다시 만듭니다. 그림 파일이 없어도 앱은 기본 그림으로 뜹니다.
 
 기획은 [PRD.md](PRD.md), 아키텍처와 구현 메모는 [SPEC.md](SPEC.md), 개발 규칙은 [CLAUDE.md](CLAUDE.md) 에 있습니다.
+
+## 라이선스
+
+[MIT](LICENSE)
