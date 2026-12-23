@@ -1,0 +1,125 @@
+/** Main · Preload · Renderer 가 함께 쓰는 타입. 런타임 의존성이 없어야 한다. */
+import type { OverlayLayout } from './layout'
+
+/** 감자의 크기와 창 안 배치. Main 이 정하고 Renderer 가 그대로 그린다. */
+export interface OverlayState {
+  /** 감자 크기 배율 (1 = 폭 140px) */
+  potatoScale: number
+  layout: OverlayLayout
+  /** 사용자가 감자를 끌어서 옮겨 놓았는가 (false 면 기본 자리인 오른쪽 아래) */
+  moved: boolean
+}
+
+export const SEASONS = ['spring', 'summer', 'autumn', 'winter'] as const
+export type Season = (typeof SEASONS)[number]
+export type SeasonOverride = 'auto' | Season
+
+/**
+ * 도구 호출 한 건의 상태.
+ * awaiting = 사용자 승인 대기, blocked = 가드가 차단, denied = 사용자가 거절
+ */
+export type ToolStatus = 'awaiting' | 'running' | 'done' | 'error' | 'blocked' | 'denied'
+
+export type ToolKind = 'list' | 'read' | 'write' | 'edit' | 'mkdir' | 'move' | 'copy' | 'delete' | 'search' | 'info' | 'shell' | 'other'
+
+export type ApprovalDetail =
+  | { kind: 'path'; label: string; value: string }
+  | { kind: 'code'; label: string; value: string; note?: string }
+  | { kind: 'diff'; label: string; removed: string; added: string }
+  | { kind: 'warning'; value: string }
+
+/** 채팅창 승인 카드에 그릴 내용. Main 이 만들어 Renderer 로 보낸다. */
+export interface ApprovalRequest {
+  requestId: string
+  callId: string
+  tool: string
+  kind: ToolKind
+  /** 카드 제목. 예: "파일 옮기기" */
+  title: string
+  /** 한 줄 요약. 예: "report.pdf → 문서" */
+  summary: string
+  details: ApprovalDetail[]
+}
+
+export type RunEndReason = 'done' | 'aborted' | 'error' | 'max-iterations'
+
+/** Main → Renderer 로 흐르는 에이전트 진행 이벤트 */
+export type AgentEvent =
+  | { type: 'run-start'; runId: string }
+  /** 감자 말풍선에 띄울 진행 문구. 예: "다운로드 폴더 살펴보는 중..." */
+  | { type: 'status'; runId: string; text: string }
+  | { type: 'assistant-start'; runId: string; messageId: string }
+  | { type: 'token'; runId: string; messageId: string; text: string }
+  | { type: 'tool-start'; runId: string; callId: string; tool: string; kind: ToolKind; label: string; status: ToolStatus }
+  | { type: 'tool-update'; runId: string; callId: string; status: ToolStatus }
+  | { type: 'tool-end'; runId: string; callId: string; status: ToolStatus; result: string }
+  | { type: 'run-end'; runId: string; reason: RunEndReason; message?: string }
+
+export interface Bootstrap {
+  version: string
+  platform: string
+  seasonOverride: SeasonOverride
+  overlay: OverlayState
+  model: string
+  /** 절대 경로로 풀린 허용 폴더 */
+  allowedDirectories: string[]
+  configPath: string | null
+  /** 설정 파일에 문제가 있으면 그 설명. 이때 에이전트는 실행되지 않는다. */
+  configError?: string
+}
+
+export interface Health {
+  ollama: {
+    ok: boolean
+    modelAvailable: boolean
+    model: string
+    baseUrl: string
+    message?: string
+  }
+  tools: {
+    count: number
+    servers: { name: string; ok: boolean; toolCount: number; error?: string }[]
+  }
+}
+
+/** Main(트레이 메뉴 등) → Renderer 로 보내는 UI 명령 */
+export type UiCommand =
+  | { type: 'open-chat' }
+  | { type: 'season-changed'; seasonOverride: SeasonOverride }
+  | { type: 'overlay-changed'; overlay: OverlayState }
+
+export interface SendResult {
+  ok: boolean
+  error?: string
+}
+
+/** 창 안에서의 커서 위치(CSS px). 창 밖이면 null */
+export type CursorPoint = { x: number; y: number } | null
+
+/** preload 가 window.potato 로 노출하는 API */
+export interface PotatoApi {
+  setIgnoreMouseEvents(ignore: boolean): void
+  /** 채팅을 닫을 때, 키보드 포커스를 원래 쓰던 앱으로 돌려준다 */
+  releaseFocus(): void
+  getBootstrap(): Promise<Bootstrap>
+  getHealth(): Promise<Health>
+  setSeasonOverride(value: SeasonOverride): Promise<SeasonOverride>
+  /** 감자 크기 배율을 바꾼다 (설정 파일에 저장된다) */
+  setPotatoScale(scale: number): void
+  /** 감자를 집어 들었다 — 놓을 때까지 창이 커서를 따라다닌다 */
+  startDrag(): void
+  /** 감자를 내려놓았다 — 그 자리에 심고 위치를 저장한다. 결과는 overlay-changed 로 온다 */
+  endDrag(): void
+  /** 감자를 기본 자리(오른쪽 아래)로 돌려보낸다 */
+  resetPosition(): void
+  sendMessage(text: string): Promise<SendResult>
+  abort(): void
+  resetConversation(): void
+  respondApproval(requestId: string, approved: boolean): void
+  quit(): void
+  onAgentEvent(listener: (event: AgentEvent) => void): () => void
+  onApprovalRequest(listener: (request: ApprovalRequest) => void): () => void
+  onCommand(listener: (command: UiCommand) => void): () => void
+  /** Main 이 OS 에서 직접 읽은 커서 위치 */
+  onCursor(listener: (point: CursorPoint) => void): () => void
+}

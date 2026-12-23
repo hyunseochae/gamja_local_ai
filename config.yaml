@@ -1,0 +1,72 @@
+# PotatoDesk 설정 파일
+# 수정한 뒤에는 앱을 다시 시작해 주세요. (계절은 감자 우클릭 메뉴에서도 바꿀 수 있어요)
+
+ui:
+  seasonOverride: "auto" # "auto" | "spring" | "summer" | "autumn" | "winter"
+  potatoScale: 0.75 # 감자 크기 배율 (0.4 ~ 1.5, 1 = 폭 140px). 감자 우클릭 메뉴의 슬라이더로도 바꿀 수 있어요
+  potatoPosition: "auto" # 감자 자리. "auto" = 화면 오른쪽 아래. 감자를 끌어서 옮기면 [x, y] 로 저장돼요
+
+llm:
+  baseUrl: "http://localhost:11434" # 로컬 전용: localhost 주소만 허용됩니다
+  # Tool Calling 지원 모델. 그래픽 메모리(VRAM)에 전부 올라가는 크기를 고르세요.
+  # - qwen2.5:7b  (4.7GB): VRAM 8GB 에서 100% GPU, 초당 약 45토큰
+  # - qwen2.5:14b (9.0GB): VRAM 12GB 이상 권장. 8GB 에서는 절반이 CPU 로 돌아 초당 약 6토큰
+  model: "qwen2.5:7b"
+  temperature: 0.2
+  maxToolIterations: 10
+  numCtx: 8192 # 컨텍스트 길이(토큰). 도구 목록이 들어가므로 8192 이상을 권장합니다
+  maxResponseTokens: 2048 # 한 번의 답변 길이 상한(토큰). 모델이 같은 말을 끝없이 이어 가면 여기서 끊습니다
+
+security:
+  # 감자가 접근할 수 있는 폴더. 이 밖의 경로는 가드가 무조건 차단합니다.
+  allowedDirectories:
+    - "~/Downloads"
+    - "~/Desktop/AI_Workspace"
+  # 실행 전에 채팅창 승인 카드로 허락을 받는 도구.
+  # 이 목록과 상관없이 파괴적 도구(덮어쓰기·이동·삭제)와 run_shell 은 항상 승인을 거칩니다.
+  requireApprovalFor:
+    - "write_file"
+    - "edit_file"
+    - "append_file"
+    - "move_file"
+    - "delete_file"
+    - "run_shell"
+  # run_shell 에서 무조건 차단하는 명령 (단어 단위로 검사, 대소문자 무시)
+  blockedCommands:
+    - "rm -rf"
+    - "sudo"
+    - "mkfs"
+    - "dd"
+    # Windows
+    - "Remove-Item -Recurse"
+    - "rd /s"
+    - "rmdir /s"
+    - "del /s"
+    - "format"
+    - "Format-Volume"
+    - "Clear-Disk"
+    - "diskpart"
+    - "reg delete"
+    - "shutdown"
+    - "Stop-Computer"
+    - "Restart-Computer"
+
+mcpServers:
+  filesystem:
+    command: "npx"
+    # "${allowedDirectories}" 자리에 위 security.allowedDirectories 가 그대로 들어갑니다.
+    # (경로를 직접 나열해도 됩니다: "~/Downloads", "~/Desktop/AI_Workspace")
+    args: ["-y", "@modelcontextprotocol/server-filesystem", "${allowedDirectories}"]
+    # 모델에게 보여 주지 않을 도구. 도구가 적을수록 로컬 모델이 빠르고 정확해집니다.
+    # - delete_file / delete_directory: 되돌릴 수 있도록 내장 delete_file(휴지통으로 이동)이 대신합니다.
+    # - 나머지: 다른 도구와 역할이 겹치거나 작은 모델이 다루기 어려운 도구. 필요하면 목록에서 빼서 켜세요.
+    disabledTools:
+      - "read_file"
+      - "read_media_file"
+      - "read_multiple_files"
+      - "directory_tree"
+      - "list_directory_with_sizes"
+      - "list_allowed_directories"
+      - "edit_file"
+      - "delete_file"
+      - "delete_directory"

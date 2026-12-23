@@ -1,0 +1,174 @@
+/**
+ * config.yaml 로더. Zod 로 검증하고, 경로를 절대 경로로 풀어 준다.
+ * Electron 에 의존하지 않는다 (테스트 가능).
+ */
+import fs from 'node:fs'
+import os from 'node:os'
+import { load } from 'js-yaml'
+import { z } from 'zod'
+import { POTATO_SCALE_DEFAULT, POTATO_SCALE_MAX, POTATO_SCALE_MIN } from '@shared/layout'
+import type { SeasonOverride } from '@shared/types'
+import { normalizeAllowedDirectories } from './guard'
+
+export const DEFAULT_REQUIRE_APPROVAL = ['write_file', 'edit_file', 'append_file', 'move_file', 'delete_file', 'run_shell']
+
+export const DEFAULT_BLOCKED_COMMANDS = [
+  'rm -rf',
+  'sudo',
+  'mkfs',
+  'dd',
+  'Remove-Item -Recurse',
+  'rd /s',
+  'rmdir /s',
+  'del /s',
+  'format',
+  'Format-Volume',
+  'Clear-Disk',
+  'diskpart',
+  'reg delete',
+  'shutdown',
+  'Stop-Computer',
+  'Restart-Computer'
+]
+
+/** `${allowedDirectories}` — MCP 서버 인자에서 허용 폴더 목록으로 치환되는 자리표시자 */
+export const ALLOWED_DIRECTORIES_TOKEN = '${allowedDirectories}'
+
+const DEFAULT_MCP_SERVERS = {
+  filesystem: {
+    command: 'npx',
+    args: ['-y', '@modelcontextprotocol/server-filesystem', ALLOWED_DIRECTORIES_TOKEN],
+    disabledTools: [
+      'read_file',
+      'read_media_file',
+      'read_multiple_files',
+      'directory_tree',
+      'list_directory_with_sizes',
+      'list_allowed_directories',
+      'edit_file',
+      'delete_file',
+      'delete_directory'
+    ]
+  }
+}
+
+/** 로컬 전용 원칙: LLM 서버는 이 PC(루프백)여야 한다. */
+function isLoopbackUrl(value: string): boolean {
+  try {
+    const url = new URL(value)
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return false
+    return ['localhost', '127.0.0.1', '[::1]', '::1'].includes(url.hostname)
+  } catch {
+    return false
+  }
+}
+
+const McpServerSchema = z.object({
+  command: z.string().min(1),
+  args: z.array(z.string()).default([]),
+  env: z.record(z.string(), z.string()).optional(),
+  disabledTools: z.array(z.string()).default([])
+})
+
+export const ConfigSchema = z.object({
+  ui: z
+    .object({
+      seasonOverride: z.enum(['auto', 'spring', 'summer', 'autumn', 'winter']).default('auto'),
+      /** 감자 크기 배율 (1 = 폭 140px) */
+      potatoScale: z.number().min(POTATO_SCALE_MIN).max(POTATO_SCALE_MAX).default(POTATO_SCALE_DEFAULT),
+      /** 감자가 박힌 자리의 화면 좌표 [x, y]. "auto" 면 화면 오른쪽 아래 */
+      potatoPosition: z.union([z.literal('auto'), z.tuple([z.number(), z.number()])]).default('auto')
+    })
+    .prefault({}),
+  llm: z
+    .object({
+      baseUrl: z
+        .string()
+        .default('http://localhost:11434')
+        .refine(isLoopbackUrl, { message: '로컬 전용 원칙에 따라 localhost(127.0.0.1) 주소만 사용할 수 있습니다' }),
+      model: z.string().min(1).default('qwen2.5:14b'),
+      temperature: z.number().min(0).max(2).default(0.2),
+      maxToolIterations: z.number().int().min(1).max(50).default(10),
+      numCtx: z.number().int().min(2048).max(262144).default(8192),
+      maxResponseTokens: z.number().int().min(128).max(32768).default(2048)
+    })
+    .prefault({}),
+  security: z
+    .object({
+      allowedDirectories: z.array(z.string().min(1)).min(1).default(['~/Downloads', '~/Desktop/AI_Workspace']),
+      requireApprovalFor: z.array(z.string()).default(DEFAULT_REQUIRE_APPROVAL),
+      blockedCommands: z.array(z.string()).default(DEFAULT_BLOCKED_COMMANDS)
+    })
+    .prefault({}),
+  mcpServers: z.record(z.string(), McpServerSchema).default(DEFAULT_MCP_SERVERS)
+})
+
+export type AppConfig = z.infer<typeof ConfigSchema>
+export type McpServerConfig = z.infer<typeof McpServerSchema>
+
+export interface LoadedConfig {
+  /** security.allowedDirectories 는 정규화된 절대 경로 */
+  config: AppConfig
+  path: string | null
+  /** 파일을 읽거나 검증하지 못했을 때의 설명. 이 경우 config 는 기본값이며 에이전트는 실행을 거부한다. */
+  error?: string
+}
+
+function describeError(error: unknown): string {
+  if (error instanceof z.ZodError) {
+    return error.issues.map((issue) => `${issue.path.join('.') || '(root)'}: ${issue.message}`).join('\n')
+  }
+  return error instanceof Error ? error.message : String(error)
+}
+
+export function parseConfig(raw: unknown, home: string = os.homedir()): AppConfig {
+  const config = ConfigSchema.parse(raw ?? {})
+  config.security.allowedDirectories = normalizeAllowedDirectories(config.security.allowedDirectories, home)
+  return config
+}
+
+export function loadConfig(filePath: string | null, home: string = os.homedir()): LoadedConfig {
+  if (filePath === null || !fs.existsSync(filePath)) {
+    return { config: parseConfig({}, home), path: null }
+  }
+  try {
+    const raw = load(fs.readFileSync(filePath, 'utf8'))
+    return { config: parseConfig(raw, home), path: filePath }
+  } catch (error) {
+    return { config: parseConfig({}, home), path: filePath, error: describeError(error) }
+  }
+}
+
+/**
+ * config.yaml 의 ui 설정 한 줄을 바꾼다. 주석과 나머지 내용은 건드리지 않는다.
+ * 그 키가 아직 없으면 `ui:` 바로 아래에 새 줄을 넣는다. 쓰지 못하면 false (이번 실행 동안만 메모리에 유지).
+ *
+ * yamlValue 는 한 줄짜리 YAML 값이어야 한다. 예: `"summer"`, `0.8`, `[1200, 980]`
+ */
+export function writeUiSetting(filePath: string, key: 'seasonOverride' | 'potatoScale' | 'potatoPosition', yamlValue: string): boolean {
+  try {
+    const text = fs.readFileSync(filePath, 'utf8')
+    // 값: 따옴표 문자열 · [ ... ] · 공백 없는 낱말 중 하나. 뒤따르는 주석은 그대로 둔다.
+    const line = new RegExp(`^([ \\t]+${key}[ \\t]*:[ \\t]*)("[^"\\n]*"|'[^'\\n]*'|\\[[^\\]\\n]*\\]|[^\\s#]+)`, 'm')
+    let next: string
+    if (line.test(text)) {
+      next = text.replace(line, (_match, prefix: string) => prefix + yamlValue)
+    } else {
+      const section = /^ui[ \t]*:[ \t]*(#.*)?\r?\n/m
+      const found = section.exec(text)
+      if (!found) return false
+      const indent = /^([ \t]+)\S/m.exec(text.slice(found.index + found[0].length))?.[1] ?? '  '
+      const at = found.index + found[0].length
+      next = `${text.slice(0, at)}${indent}${key}: ${yamlValue}\n${text.slice(at)}`
+    }
+    fs.writeFileSync(filePath, next, 'utf8')
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** 계절 수동 고정값을 config.yaml 에 반영한다. */
+export function writeSeasonOverride(filePath: string, value: SeasonOverride): boolean {
+  return writeUiSetting(filePath, 'seasonOverride', `"${value}"`)
+}

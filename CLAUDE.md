@@ -1,0 +1,58 @@
+# CLAUDE.md
+
+이 파일은 Claude Code(또는 AI 코딩 어시스턴트)가 **PotatoDesk** 프로젝트를 개발·유지보수할 때 따라야 할 핵심 규칙과 작업 지침을 정의합니다.
+
+## 1. 프로젝트 요약
+* **목표:** 4계절 감자 캐릭터가 화면 하단에 절반 박혀 있다가, 클릭 시 뽑혀 올라와 텍스트로 로컬 AI(Ollama + MCP)를 통해 PC를 안전하게 제어하는 Electron 데스크톱 앱 구축.
+* **상세 문서:** 기획은 `PRD.md`, 아키텍처와 스펙은 `SPEC.md`를 항상 기준(Source of Truth)으로 삼을 것.
+
+## 2. 개발 환경 및 명령어
+* **패키지 관리:** `pnpm` (또는 `npm`) 사용. 현재 저장소는 `npm` 으로 설치되어 있다 (`package-lock.json`).
+* **자주 쓰는 명령어:** (`pnpm` 을 쓰면 `npm run` 대신 `pnpm`)
+  * 의존성 설치: `npm install`
+  * 개발 모드 실행: `npm run dev`
+  * 테스트 실행: `npm test`
+  * 타입 체크: `npm run typecheck`
+  * 빌드 후 실행: `npm run build` → `npm start`
+* **실행 전 준비:** [Ollama](https://ollama.com) 설치 후 `ollama pull qwen2.5:7b` (모델은 `config.yaml` 의 `llm.model`. VRAM 에 전부 올라가는 크기를 쓴다 — 8GB 는 `qwen2.5:7b`, 12GB 이상은 `qwen2.5:14b`).
+
+## 3. 아키텍처 및 코딩 원칙 (MUST FOLLOW)
+1. **Electron 보안 원칙:**
+   * `nodeIntegration: false`, `contextIsolation: true`를 반드시 유지한다.
+   * Renderer는 `src/preload/index.ts`의 `contextBridge`를 통해서만 Main Process와 통신한다.
+2. **투명 창 & 클릭 통과 UX:**
+   * 투명 배경 영역은 반드시 뒤쪽 창으로 클릭이 통과(`setIgnoreMouseEvents(true, { forward: true })`)되어야 한다.
+   * 감자 이미지와 열린 채팅창 영역에서만 마우스 이벤트를 받도록 정확히 토글한다.
+3. **보안 가드 우회 금지:**
+   * 모든 MCP 도구 실행은 반드시 `src/main/guard.ts`를 통과해야 한다.
+   * `requireApprovalFor`에 등록된 도구는 채팅 UI의 사용자 승인 없이 절대 실행하지 않는다.
+   * 파일 경로는 반드시 `path.resolve()` 및 `fs.realpathSync()`(존재 시)로 정규화 후 `allowedDirectories` 내부인지 검증한다.
+4. **로컬 전용 원칙:**
+   * 외부 클라우드 API 키나 원격 텔레메트리를 코드에 추가하지 않는다.
+5. **에셋 폴백(Fallback):**
+   * `assets/potato/{season}.png` 파일이 아직 없을 경우에도 앱이 크래시되지 않고 개발/테스트할 수 있도록 기본 SVG/플레이스홀더 폴백을 제공한다.
+
+## 4. 구현 로드맵 (단계별 작업 순서)
+새 기능을 구현할 때는 아래 순서대로 작게 나누어 개발하고 각 단계마다 동작을 확인한다.
+
+* **Step 1: 프로젝트 초기화 & 투명 오버레이 창**
+  * `electron-vite` (React + TypeScript) + Tailwind CSS + Framer Motion 세팅.
+  * 우측 하단 고정 투명 창 생성 및 클릭 통과(Click-through) IPC 구현.
+* **Step 2: 4계절 감자 위젯 UI & 애니메이션**
+  * `PotatoWidget.tsx` 구현 (땅속 50% 대기 → 호버 시 살짝 올라옴 → 클릭 시 수확 애니메이션).
+  * `season.ts`로 현재 월에 맞는 감자 이미지 자동 선택 및 수동 전환 기능.
+* **Step 3: 보안 가드 & 감사 로그**
+  * `src/main/config.ts`, `src/main/guard.ts`, `src/main/audit.ts` 구현.
+  * `tests/guard.test.ts`로 경로 탈출(`../`) 및 금지 명령어 차단 단위 테스트 통과.
+* **Step 4: Ollama + MCP 에이전트 엔진**
+  * `src/main/mcpManager.ts` (Filesystem MCP 연결) 및 `src/main/agent.ts` (Tool Calling 루프, 스트리밍, HITL 승인 대기).
+* **Step 5: 채팅 팝업 UI 연결 & 통합 테스트**
+  * `ChatPopup.tsx` 및 `ApprovalCard.tsx` 구현 후 Main Process IPC와 연결.
+  * 감자 클릭 → 채팅 입력 → 도구 승인 카드 클릭 → 로컬 파일 정리 완료 시나리오 검증.
+
+## 5. 작업 시 주의사항
+* 코드를 수정하기 전에 관련된 `SPEC.md` 섹션을 먼저 확인한다.
+* `guard.ts`를 수정할 때는 반드시 `tests/guard.test.ts`를 실행해 보안 회귀가 없는지 확인한다.
+* 도구 실행 경로는 `guard.authorize()` → 실행 티켓 → `tools.execute(ticket)` 하나뿐이다. 티켓 없이 도구를 실행하는 경로를 만들지 않는다.
+* 클릭 통과는 DOM `mouseleave` 를 믿지 않는다. Windows 에서 통과→수신 전환 직후 가짜 `mouseleave` 가 끼어들어 감자 클릭이 뒤쪽 창으로 새기 때문에, 커서 위치는 Main 이 OS 에서 직접 읽어 Renderer 에 알려 준다 (`src/main/ipc.ts`, `useClickThrough.ts`). 이 부분을 고치면 실제 마우스로 감자를 눌러 확인한다.
+* 감자 이미지를 바꿀 때는 원본 사진을 `assets/potato/originals/` 에 두고 `scripts/make-cutouts.py` 로 투명 PNG 를 다시 만든다.

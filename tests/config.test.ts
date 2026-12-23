@@ -1,0 +1,120 @@
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { loadConfig, parseConfig, writeSeasonOverride, writeUiSetting } from '../src/main/config'
+import { resolveSeason, seasonForMonth } from '../src/shared/season'
+
+let dir: string
+
+beforeAll(() => {
+  dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'potatodesk-config-')))
+})
+
+afterAll(() => {
+  fs.rmSync(dir, { recursive: true, force: true })
+})
+
+describe('config.yaml', () => {
+  it('빈 설정은 SPEC 의 기본값으로 채워진다', () => {
+    const config = parseConfig({}, dir)
+    expect(config.ui.seasonOverride).toBe('auto')
+    expect(config.llm).toMatchObject({ baseUrl: 'http://localhost:11434', model: 'qwen2.5:14b', temperature: 0.2, maxToolIterations: 10 })
+    expect(config.security.allowedDirectories).toEqual([path.join(dir, 'Downloads'), path.join(dir, 'Desktop', 'AI_Workspace')])
+    expect(config.security.requireApprovalFor).toEqual(expect.arrayContaining(['write_file', 'move_file', 'delete_file', 'run_shell']))
+    expect(config.security.blockedCommands).toEqual(expect.arrayContaining(['rm -rf', 'sudo', 'mkfs', 'dd']))
+    expect(config.mcpServers.filesystem.command).toBe('npx')
+  })
+
+  it('로컬 전용: localhost 가 아닌 LLM 주소는 거부한다', () => {
+    expect(() => parseConfig({ llm: { baseUrl: 'https://api.example.com' } }, dir)).toThrow()
+    expect(() => parseConfig({ llm: { baseUrl: 'http://192.168.0.10:11434' } }, dir)).toThrow()
+    expect(parseConfig({ llm: { baseUrl: 'http://127.0.0.1:11434' } }, dir).llm.baseUrl).toBe('http://127.0.0.1:11434')
+  })
+
+  it('파일이 잘못되면 기본값으로 뜨되 오류를 알려 준다', () => {
+    const file = path.join(dir, 'broken.yaml')
+    fs.writeFileSync(file, 'ui:\n  seasonOverride: "monsoon"\n')
+    const loaded = loadConfig(file, dir)
+    expect(loaded.error).toContain('ui.seasonOverride')
+    expect(loaded.config.ui.seasonOverride).toBe('auto')
+  })
+
+  it('파일이 없으면 기본값으로 뜬다', () => {
+    const loaded = loadConfig(path.join(dir, 'missing.yaml'), dir)
+    expect(loaded.path).toBeNull()
+    expect(loaded.error).toBeUndefined()
+  })
+
+  it('계절 고정값을 주석을 보존한 채 파일에 반영한다', () => {
+    const file = path.join(dir, 'config.yaml')
+    fs.writeFileSync(file, '# 주석\nui:\n  seasonOverride: "auto" # 설명\nllm:\n  model: "qwen3"\n')
+    expect(writeSeasonOverride(file, 'summer')).toBe(true)
+    const text = fs.readFileSync(file, 'utf8')
+    expect(text).toContain('seasonOverride: "summer" # 설명')
+    expect(text).toContain('# 주석')
+    expect(loadConfig(file, dir).config.ui.seasonOverride).toBe('summer')
+  })
+})
+
+describe('감자 크기·자리 설정', () => {
+  it('기본값은 조금 작은 감자, 오른쪽 아래 자리다', () => {
+    const config = parseConfig({}, dir)
+    expect(config.ui.potatoScale).toBe(0.75)
+    expect(config.ui.potatoPosition).toBe('auto')
+  })
+
+  it('저장된 자리는 [x, y] 로 읽고, 범위를 벗어난 배율은 거부한다', () => {
+    expect(parseConfig({ ui: { potatoScale: 1.2, potatoPosition: [-300, 950] } }, dir).ui).toMatchObject({ potatoScale: 1.2, potatoPosition: [-300, 950] })
+    expect(() => parseConfig({ ui: { potatoScale: 5 } }, dir)).toThrow()
+    expect(() => parseConfig({ ui: { potatoPosition: 'left' } }, dir)).toThrow()
+  })
+
+  it('있는 줄은 값만 바꾸고 주석은 그대로 둔다', () => {
+    const file = path.join(dir, 'ui-existing.yaml')
+    fs.writeFileSync(file, '# 머리말\nui:\n  seasonOverride: "auto" # 계절\n  potatoScale: 0.75 # 크기\n  potatoPosition: "auto" # 자리\nllm:\n  model: "m"\n')
+    expect(writeUiSetting(file, 'potatoScale', '1.2')).toBe(true)
+    expect(writeUiSetting(file, 'potatoPosition', '[-300, 950]')).toBe(true)
+    const text = fs.readFileSync(file, 'utf8')
+    expect(text).toContain('  potatoScale: 1.2 # 크기\n')
+    expect(text).toContain('  potatoPosition: [-300, 950] # 자리\n')
+    expect(text).toContain('# 머리말')
+    expect(loadConfig(file, dir).config.ui).toMatchObject({ seasonOverride: 'auto', potatoScale: 1.2, potatoPosition: [-300, 950] })
+
+    // [x, y] → "auto" 로 되돌리기
+    expect(writeUiSetting(file, 'potatoPosition', '"auto"')).toBe(true)
+    expect(fs.readFileSync(file, 'utf8')).toContain('  potatoPosition: "auto" # 자리\n')
+    expect(loadConfig(file, dir).config.ui.potatoPosition).toBe('auto')
+  })
+
+  it('예전 설정 파일처럼 줄이 없으면 ui: 아래에 새로 넣는다', () => {
+    const file = path.join(dir, 'ui-missing.yaml')
+    fs.writeFileSync(file, 'ui:\n  seasonOverride: "winter" # 계절\n\nllm:\n  model: "m"\n')
+    expect(writeUiSetting(file, 'potatoScale', '0.6')).toBe(true)
+    expect(writeUiSetting(file, 'potatoPosition', '[100, 200]')).toBe(true)
+    const loaded = loadConfig(file, dir)
+    expect(loaded.error).toBeUndefined()
+    expect(loaded.config.ui).toMatchObject({ seasonOverride: 'winter', potatoScale: 0.6, potatoPosition: [100, 200] })
+    expect(loaded.config.llm.model).toBe('m')
+  })
+
+  it('ui 항목이 아예 없으면 건드리지 않는다', () => {
+    const file = path.join(dir, 'ui-none.yaml')
+    fs.writeFileSync(file, 'llm:\n  model: "m"\n')
+    expect(writeUiSetting(file, 'potatoScale', '0.6')).toBe(false)
+    expect(fs.readFileSync(file, 'utf8')).toBe('llm:\n  model: "m"\n')
+  })
+})
+
+describe('계절 판별', () => {
+  it('봄 3~5 · 여름 6~8 · 가을 9~11 · 겨울 12~2', () => {
+    const expected = ['winter', 'winter', 'spring', 'spring', 'spring', 'summer', 'summer', 'summer', 'autumn', 'autumn', 'autumn', 'winter']
+    expect(Array.from({ length: 12 }, (_, index) => seasonForMonth(index + 1))).toEqual(expected)
+  })
+
+  it('수동 고정값이 자동 판별보다 우선한다', () => {
+    const july = new Date(2026, 6, 15)
+    expect(resolveSeason('auto', july)).toBe('summer')
+    expect(resolveSeason('winter', july)).toBe('winter')
+  })
+})

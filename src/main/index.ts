@@ -1,0 +1,352 @@
+/**
+ * 앱 진입점 — 화면 우측 하단에 투명 오버레이 창을 띄우고, 에이전트(Ollama + MCP + 가드)를 조립한다.
+ */
+import { app, BrowserWindow, Menu, Tray, nativeImage, net, protocol, screen, session, shell } from 'electron'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { pathToFileURL } from 'node:url'
+import { IPC } from '@shared/ipc'
+import { WINDOW_MAX_HEIGHT, WINDOW_WIDTH } from '@shared/layout'
+import { resolveSeason, SEASON_LABEL } from '@shared/season'
+import { SEASONS, type AgentEvent, type ApprovalRequest, type Season, type SeasonOverride, type UiCommand } from '@shared/types'
+import autumnIcon from '../../resources/tray/autumn.png?asset'
+import springIcon from '../../resources/tray/spring.png?asset'
+import summerIcon from '../../resources/tray/summer.png?asset'
+import winterIcon from '../../resources/tray/winter.png?asset'
+import { Agent } from './agent'
+import { AuditLog } from './audit'
+import { loadConfig, writeSeasonOverride, writeUiSetting } from './config'
+import { Guard, isInside } from './guard'
+import { registerIpc } from './ipc'
+import { OllamaClient } from './llm'
+import { McpManager } from './mcpManager'
+import { WindowPlacement } from './placement'
+import { buildSystemPrompt } from './prompt'
+import { createBuiltinTools, ToolRegistry } from './tools'
+
+/** 트레이 메뉴에서 고를 수 있는 감자 크기 */
+const TRAY_SCALES: [number, string][] = [
+  [0.5, '아주 작게 (50%)'],
+  [0.75, '작게 (75%)'],
+  [1, '보통 (100%)'],
+  [1.25, '크게 (125%)'],
+  [1.5, '아주 크게 (150%)']
+]
+const TRAY_ICONS: Record<Season, string> = { spring: springIcon, summer: summerIcon, autumn: autumnIcon, winter: winterIcon }
+
+const isDev = !app.isPackaged
+const home = os.homedir()
+/** 개발 중에는 프로젝트 루트, 패키징 후에는 실행 파일이 있는 폴더 */
+const appRoot = isDev ? app.getAppPath() : path.dirname(app.getPath('exe'))
+
+let tray: Tray | null = null
+
+/**
+ * Renderer 는 file:// 대신 전용 스킴(potato://app/…)으로 불러온다.
+ * 고유한 출처(origin)가 생겨서 CSP 의 'self' 가 정확히 우리 번들만 가리키고,
+ * 감자 PNG 의 알파 값을 캔버스로 읽을 수 있다(픽셀 단위 클릭 통과).
+ */
+const APP_SCHEME = 'potato'
+const RENDERER_ROOT = path.join(__dirname, '../renderer')
+protocol.registerSchemesAsPrivileged([{ scheme: APP_SCHEME, privileges: { standard: true, secure: true, supportFetchAPI: true } }])
+
+function serveRenderer(): void {
+  protocol.handle(APP_SCHEME, (request) => {
+    try {
+      const url = new URL(request.url)
+      const target = path.join(RENDERER_ROOT, decodeURIComponent(url.pathname))
+      if (url.host !== 'app' || !isInside(target, RENDERER_ROOT)) return new Response('Not found', { status: 404 })
+      return net.fetch(pathToFileURL(target).toString())
+    } catch {
+      return new Response('Not found', { status: 404 })
+    }
+  })
+}
+
+function resolveConfigPath(): string | null {
+  const candidates = [
+    process.env.POTATODESK_CONFIG,
+    path.join(process.cwd(), 'config.yaml'),
+    path.join(appRoot, 'config.yaml'),
+    path.join(app.getPath('userData'), 'config.yaml')
+  ].filter((candidate): candidate is string => typeof candidate === 'string' && candidate !== '')
+  return candidates.find((candidate) => fs.existsSync(candidate)) ?? null
+}
+
+function createWindow(): BrowserWindow {
+  const window = new BrowserWindow({
+    // SPEC §4: 채팅창이 펼쳐졌을 때를 감안한 크기. 자리는 WindowPlacement 가 잡는다.
+    width: WINDOW_WIDTH,
+    height: WINDOW_MAX_HEIGHT,
+    show: false,
+    transparent: true,
+    frame: false,
+    alwaysOnTop: true,
+    resizable: false,
+    hasShadow: false,
+    skipTaskbar: true,
+    maximizable: false,
+    minimizable: false,
+    fullscreenable: false,
+    backgroundColor: '#00000000',
+    title: 'PotatoDesk',
+    webPreferences: {
+      preload: path.join(__dirname, '../preload/index.js'),
+      // Electron 보안 원칙 (CLAUDE.md §3-1)
+      nodeIntegration: false,
+      contextIsolation: true,
+      sandbox: true,
+      webSecurity: true,
+      spellcheck: false,
+      backgroundThrottling: false,
+      devTools: isDev
+    }
+  })
+
+  window.setAlwaysOnTop(true, 'floating')
+  // 기본 상태: 투명 영역의 클릭은 뒤쪽 창으로 통과. Renderer 가 감자·채팅창 위에서만 해제한다.
+  window.setIgnoreMouseEvents(true, { forward: true })
+  window.once('ready-to-show', () => window.showInactive())
+
+  // 창 안에서는 어떤 탐색도, 새 창도 허용하지 않는다.
+  window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+  window.webContents.on('will-navigate', (event) => event.preventDefault())
+
+  if (isDev) {
+    window.webContents.on('before-input-event', (_event, input) => {
+      if (input.type === 'keyDown' && input.key === 'F12') window.webContents.toggleDevTools()
+    })
+  }
+
+  if (isDev && process.env.ELECTRON_RENDERER_URL) void window.loadURL(process.env.ELECTRON_RENDERER_URL)
+  else void window.loadURL(`${APP_SCHEME}://app/index.html`)
+  return window
+}
+
+/** 로컬 전용 원칙: Renderer 는 이 PC 밖으로 어떤 요청도 보내지 못한다. */
+function lockDownNetwork(): void {
+  session.defaultSession.setPermissionRequestHandler((_contents, _permission, callback) => callback(false))
+  session.defaultSession.webRequest.onBeforeRequest({ urls: ['http://*/*', 'https://*/*', 'ws://*/*', 'wss://*/*'] }, (details, callback) => {
+    let local = false
+    try {
+      local = ['localhost', '127.0.0.1', '[::1]'].includes(new URL(details.url).hostname)
+    } catch {
+      local = false
+    }
+    callback({ cancel: !local })
+  })
+}
+
+function start(): void {
+  const loaded = loadConfig(resolveConfigPath(), home)
+  const { config } = loaded
+  if (loaded.error) console.error(`[config] ${loaded.path} 을(를) 읽지 못해 기본값으로 시작합니다:\n${loaded.error}`)
+
+  // 허용 폴더가 아직 없으면 만들어 둔다. (예: ~/Desktop/AI_Workspace)
+  for (const dir of config.security.allowedDirectories) {
+    try {
+      fs.mkdirSync(dir, { recursive: true })
+    } catch (error) {
+      console.error(`[config] 허용 폴더를 만들지 못했습니다: ${dir}`, error)
+    }
+  }
+
+  const logDir = process.env.POTATODESK_LOG_DIR || (isDev ? path.join(appRoot, 'logs') : path.join(app.getPath('userData'), 'logs'))
+  const audit = new AuditLog(path.join(logDir, 'audit.log'))
+  const guard = new Guard(
+    {
+      allowedDirectories: config.security.allowedDirectories,
+      requireApprovalFor: config.security.requireApprovalFor,
+      blockedCommands: config.security.blockedCommands
+    },
+    home
+  )
+  const mcp = new McpManager(config.mcpServers, {
+    allowedDirectories: config.security.allowedDirectories,
+    cwd: appRoot,
+    home,
+    clientVersion: app.getVersion()
+  })
+  const tools = new ToolRegistry(
+    guard,
+    mcp,
+    createBuiltinTools({
+      platform: process.platform,
+      allowedDirectories: config.security.allowedDirectories,
+      trash: (target) => shell.trashItem(target)
+    })
+  )
+  const llm = new OllamaClient({
+    baseUrl: config.llm.baseUrl,
+    model: config.llm.model,
+    temperature: config.llm.temperature,
+    numCtx: config.llm.numCtx,
+    maxResponseTokens: config.llm.maxResponseTokens
+  })
+
+  const window = createWindow()
+  const send = (channel: string, payload: AgentEvent | ApprovalRequest | UiCommand): void => {
+    if (!window.isDestroyed()) window.webContents.send(channel, payload)
+  }
+
+  const agent = new Agent({
+    llm,
+    tools,
+    guard,
+    audit,
+    emit: (event) => send(IPC.agentEvent, event),
+    requestApproval: (request) => send(IPC.approvalRequest, request),
+    systemPrompt: () =>
+      buildSystemPrompt({ allowedDirectories: config.security.allowedDirectories, platform: process.platform, now: new Date() }),
+    maxToolIterations: config.llm.maxToolIterations,
+    // 한국어·영어가 섞인 글은 토큰당 대략 2~3자. 절반은 도구 목록과 응답 몫으로 남긴다.
+    historyCharBudget: Math.round(config.llm.numCtx * 1.25),
+    home
+  })
+
+  // 감자의 크기와 자리 (감자를 끌어서 옮기거나 메뉴에서 크기를 바꾸면 config.yaml 에 저장된다)
+  const placement = new WindowPlacement({
+    window,
+    scale: config.ui.potatoScale,
+    position: config.ui.potatoPosition === 'auto' ? null : { x: config.ui.potatoPosition[0], y: config.ui.potatoPosition[1] },
+    onChange: (overlay) => {
+      send(IPC.command, { type: 'overlay-changed', overlay })
+      if (tray) refreshTray()
+    },
+    onPersist: ({ scale, position }) => {
+      if (!loaded.path || loaded.error) return
+      writeUiSetting(loaded.path, 'potatoScale', String(scale))
+      writeUiSetting(loaded.path, 'potatoPosition', position ? `[${position.x}, ${position.y}]` : '"auto"')
+    }
+  })
+
+  let seasonOverride: SeasonOverride = config.ui.seasonOverride
+  const setSeasonOverride = (value: SeasonOverride): SeasonOverride => {
+    seasonOverride = value
+    if (loaded.path && !loaded.error) writeSeasonOverride(loaded.path, value)
+    refreshTray()
+    send(IPC.command, { type: 'season-changed', seasonOverride })
+    return seasonOverride
+  }
+
+  const openChat = (): void => {
+    if (window.isDestroyed()) return
+    window.show()
+    window.focus()
+    send(IPC.command, { type: 'open-chat' })
+  }
+
+  const quit = (): void => {
+    agent.abort()
+    app.quit()
+  }
+
+  function refreshTray(): void {
+    const season = resolveSeason(seasonOverride)
+    const icon = nativeImage.createFromPath(TRAY_ICONS[season]).resize({ width: 32, height: 32, quality: 'best' })
+    if (!tray) {
+      tray = new Tray(icon)
+      tray.setToolTip('PotatoDesk')
+      tray.on('click', openChat)
+    } else {
+      tray.setImage(icon)
+    }
+    const seasonItem = (value: SeasonOverride, label: string): Electron.MenuItemConstructorOptions => ({
+      label,
+      type: 'radio',
+      checked: seasonOverride === value,
+      click: () => void setSeasonOverride(value)
+    })
+    tray.setContextMenu(
+      Menu.buildFromTemplate([
+        { label: '감자 부르기', click: openChat },
+        { type: 'separator' },
+        {
+          label: '계절 옷',
+          submenu: [
+            seasonItem('auto', `자동 (지금은 ${SEASON_LABEL[resolveSeason('auto')]})`),
+            ...SEASONS.map((value) => seasonItem(value, SEASON_LABEL[value]))
+          ]
+        },
+        {
+          label: '감자 크기',
+          submenu: TRAY_SCALES.map(([scale, label]) => ({
+            label,
+            type: 'radio' as const,
+            checked: Math.abs(placement.state.potatoScale - scale) < 0.13,
+            click: () => placement.setScale(scale)
+          }))
+        },
+        { label: '감자를 원래 자리로', enabled: placement.state.moved, click: () => placement.resetPosition() },
+        { type: 'separator' },
+        { label: '설정 파일 열기', enabled: loaded.path !== null, click: () => loaded.path && void shell.openPath(loaded.path) },
+        { label: '감사 로그 폴더 열기', click: () => (fs.mkdirSync(logDir, { recursive: true }), void shell.openPath(logDir)) },
+        { type: 'separator' },
+        { label: 'PotatoDesk 종료', click: quit }
+      ])
+    )
+  }
+
+  registerIpc({
+    window,
+    agent,
+    guard,
+    llm,
+    mcp,
+    tools,
+    bootstrap: () => ({
+      version: app.getVersion(),
+      platform: process.platform,
+      seasonOverride,
+      overlay: placement.state,
+      model: config.llm.model,
+      allowedDirectories: config.security.allowedDirectories,
+      configPath: loaded.path,
+      configError: loaded.error
+    }),
+    setSeasonOverride,
+    placement,
+    quit
+  })
+
+  refreshTray()
+  placement.apply()
+  // 달이 바뀌어 계절이 넘어가면 트레이 아이콘도 따라간다.
+  setInterval(refreshTray, 60 * 60 * 1000).unref()
+
+  // 작업표시줄 위치·해상도가 바뀌면 감자 자리에 맞춰 창을 다시 놓는다
+  const reposition = (): void => placement.apply()
+  screen.on('display-metrics-changed', reposition)
+  screen.on('display-added', reposition)
+  screen.on('display-removed', reposition)
+
+  app.on('second-instance', openChat)
+  window.on('closed', () => agent.abort())
+  app.on('before-quit', () => {
+    placement.dispose()
+    agent.abort()
+    void mcp.stop()
+  })
+
+  // MCP 서버는 미리 띄워 둔다. 실패해도 앱은 계속 뜬다 (채팅창에서 상태를 안내).
+  void mcp.start()
+}
+
+if (!app.requestSingleInstanceLock()) {
+  app.quit()
+} else {
+  if (process.platform === 'win32') app.setAppUserModelId('com.potatodesk.app')
+  Menu.setApplicationMenu(null)
+
+  void app.whenReady().then(() => {
+    lockDownNetwork()
+    serveRenderer()
+    start()
+  })
+
+  app.on('window-all-closed', () => app.quit())
+  process.on('uncaughtException', (error) => console.error('[main] 처리되지 않은 오류:', error))
+  process.on('unhandledRejection', (reason) => console.error('[main] 처리되지 않은 거부:', reason))
+}
+

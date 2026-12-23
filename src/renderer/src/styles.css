@@ -1,0 +1,299 @@
+@import 'tailwindcss';
+@import 'pretendard/dist/web/variable/pretendardvariable.css';
+
+/* ── 디자인 토큰 ─────────────────────────────────────────────
+   바탕은 감자 인형과 어울리는 따뜻한 크림·브라운, 포인트 색은 계절 옷에서 가져온다. */
+@theme {
+  --font-sans: 'Pretendard Variable', Pretendard, -apple-system, 'Segoe UI', 'Malgun Gothic', sans-serif;
+  /* 영문·숫자는 고정폭, 한글은 Pretendard 로 (시스템 고정폭 한글 글꼴은 자간이 벌어져 보인다) */
+  --font-mono: 'Cascadia Code', 'Cascadia Mono', Consolas, 'Pretendard Variable', ui-monospace, monospace;
+
+  --color-paper: #fffcf6;
+  --color-paper-2: #f7f0e3;
+  --color-paper-3: #ede2cf;
+  --color-ink: #3b2a1e;
+  --color-ink-2: #725d4c;
+  --color-ink-3: #a08b78;
+  --color-line: rgb(112 78 44 / 0.15);
+  --color-ok: #3d8a58;
+  --color-warn: #a9690f;
+  --color-danger: #bf3a2b;
+
+  --shadow-panel: 0 18px 30px -16px rgb(58 34 12 / 0.45), 0 2px 10px -2px rgb(58 34 12 / 0.16);
+  --shadow-card: 0 6px 16px -8px rgb(58 34 12 / 0.28), 0 1px 3px rgb(58 34 12 / 0.08);
+  --shadow-bubble: 0 8px 18px -10px rgb(58 34 12 / 0.4), 0 1px 4px rgb(58 34 12 / 0.1);
+}
+
+@theme inline {
+  --color-accent: var(--accent);
+  --color-accent-deep: var(--accent-deep);
+  --color-accent-soft: var(--accent-soft);
+  --color-accent-tint: var(--accent-tint);
+}
+
+/* 계절별 포인트 색 — 흰 글자와의 명암비 4.5:1 이상 */
+:root,
+[data-season='autumn'] {
+  --accent: #b05a1b; /* 코듀로이 캐러멜 */
+  --accent-deep: #8a4412;
+  --accent-soft: #fbeedb;
+  --accent-tint: #f1d6b3;
+}
+[data-season='spring'] {
+  --accent: #c8406e; /* 벚꽃 */
+  --accent-deep: #a32f57;
+  --accent-soft: #fdecf2;
+  --accent-tint: #f7cbd9;
+}
+[data-season='summer'] {
+  --accent: #127a9b; /* 하와이안 셔츠의 몬스테라 블루 */
+  --accent-deep: #0c5f7a;
+  --accent-soft: #e4f4f6;
+  --accent-tint: #bbe2e9;
+}
+[data-season='winter'] {
+  --accent: #c0303d; /* 빨간 패딩 */
+  --accent-deep: #96222e;
+  --accent-soft: #fdecec;
+  --accent-tint: #f4c6ca;
+}
+
+/* ── 바탕 ─────────────────────────────────────────────────────
+   Tailwind 유틸리티(outline-none 등)가 이길 수 있도록 base 레이어에 둔다. */
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    background: transparent;
+  }
+
+  body {
+    margin: 0;
+    overflow: hidden;
+    font-family: var(--font-sans);
+    color: var(--color-ink);
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+    user-select: none;
+    cursor: default;
+  }
+
+  button {
+    cursor: pointer;
+    font: inherit;
+  }
+  button:disabled {
+    cursor: default;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+
+  .selectable {
+    user-select: text;
+    cursor: text;
+  }
+  ::selection {
+    background: var(--accent-tint);
+  }
+}
+
+/* ── 채팅 스크롤 ────────────────────────────────────────────── */
+.chat-scroll {
+  scrollbar-gutter: stable;
+}
+.chat-scroll::-webkit-scrollbar,
+.thin-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+.chat-scroll::-webkit-scrollbar-thumb,
+.thin-scroll::-webkit-scrollbar-thumb {
+  border-radius: 999px;
+  background: rgb(112 78 44 / 0.2);
+}
+.chat-scroll::-webkit-scrollbar-thumb:hover,
+.thin-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgb(112 78 44 / 0.35);
+}
+.chat-scroll::-webkit-scrollbar-track,
+.thin-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+/* ── 마크다운 (감자의 답변) ─────────────────────────────────── */
+.md > :first-child {
+  margin-top: 0;
+}
+.md > :last-child {
+  margin-bottom: 0;
+}
+.md p {
+  margin: 0.45em 0;
+}
+.md ul,
+.md ol {
+  margin: 0.45em 0;
+  padding-left: 1.25em;
+}
+.md ul {
+  list-style: disc;
+}
+.md ol {
+  list-style: decimal;
+}
+.md li {
+  margin: 0.18em 0;
+}
+.md li::marker {
+  color: var(--color-ink-3);
+}
+.md strong {
+  font-weight: 650;
+}
+.md h1,
+.md h2,
+.md h3,
+.md h4 {
+  margin: 0.8em 0 0.3em;
+  font-size: 1em;
+  font-weight: 700;
+}
+.md code {
+  border-radius: 6px;
+  background: rgb(112 78 44 / 0.1);
+  padding: 0.1em 0.38em;
+  font-family: var(--font-mono);
+  font-size: 0.88em;
+}
+.md pre {
+  margin: 0.55em 0;
+  overflow-x: auto;
+  border-radius: 12px;
+  background: #33261c;
+  padding: 0.7em 0.85em;
+  color: #f6ead9;
+  font-size: 0.86em;
+  line-height: 1.5;
+}
+.md pre code {
+  background: none;
+  padding: 0;
+  font-size: 1em;
+}
+.md blockquote {
+  margin: 0.5em 0;
+  border-left: 3px solid var(--accent-tint);
+  padding-left: 0.7em;
+  color: var(--color-ink-2);
+}
+.md hr {
+  margin: 0.7em 0;
+  border: 0;
+  border-top: 1px solid var(--color-line);
+}
+.md table {
+  margin: 0.55em 0;
+  border-collapse: collapse;
+  font-size: 0.92em;
+}
+.md th,
+.md td {
+  border: 1px solid var(--color-line);
+  padding: 0.25em 0.55em;
+  text-align: left;
+}
+.md th {
+  background: rgb(112 78 44 / 0.07);
+  font-weight: 600;
+}
+
+/* ── 작은 움직임 ────────────────────────────────────────────── */
+@keyframes dot-bounce {
+  0%,
+  60%,
+  100% {
+    transform: translateY(0);
+    opacity: 0.45;
+  }
+  30% {
+    transform: translateY(-3px);
+    opacity: 1;
+  }
+}
+.typing-dot {
+  animation: dot-bounce 1.2s ease-in-out infinite;
+}
+
+@keyframes caret-blink {
+  50% {
+    opacity: 0;
+  }
+}
+/* 답변이 흘러나오는 동안 마지막 줄 끝에서 깜빡이는 점 */
+.streaming .md > :last-child::after {
+  content: '';
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-left: 4px;
+  border-radius: 50%;
+  background: var(--accent);
+  vertical-align: 1px;
+  animation: caret-blink 0.9s steps(2, start) infinite;
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+.spin {
+  animation: spin 0.9s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .typing-dot,
+  .streaming .md > :last-child::after,
+  .spin {
+    animation-duration: 0s;
+    animation-iteration-count: 1;
+  }
+}
+
+/* 감자 크기 슬라이더 (감자 메뉴) */
+.size-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 22px;
+  margin: 0;
+  background: transparent;
+  cursor: pointer;
+}
+.size-slider::-webkit-slider-runnable-track {
+  height: 5px;
+  border-radius: 999px;
+  background: var(--accent-tint);
+}
+.size-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 16px;
+  height: 16px;
+  margin-top: -5.5px;
+  border: 2px solid #fff;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 1px 4px rgb(58 34 12 / 0.35);
+  transition: transform 0.12s ease;
+}
+.size-slider:hover::-webkit-slider-thumb,
+.size-slider:focus-visible::-webkit-slider-thumb {
+  transform: scale(1.12);
+}
+.size-slider:focus-visible {
+  outline: none;
+}

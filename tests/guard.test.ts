@@ -1,0 +1,510 @@
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import {
+  Guard,
+  evaluateToolCall,
+  expandHome,
+  findBlockedCommand,
+  findEscapingPaths,
+  isInside,
+  normalizeAllowedDirectories,
+  resolveSafePath,
+  type GuardPolicy,
+  type GuardTicket
+} from '../src/main/guard'
+
+const isWindows = process.platform === 'win32'
+
+let root: string
+let allowed: string
+let outside: string
+let home: string
+let policy: GuardPolicy
+
+const READ_ONLY = { readOnly: true, destructive: false }
+const DESTRUCTIVE = { readOnly: false, destructive: true }
+const HARMLESS_WRITE = { readOnly: false, destructive: false }
+
+const BLOCKED = [
+  'rm -rf',
+  'sudo',
+  'mkfs',
+  'dd',
+  'Remove-Item -Recurse',
+  'rd /s',
+  'rmdir /s',
+  'del /s',
+  'format',
+  'reg delete',
+  'shutdown'
+]
+
+beforeAll(() => {
+  root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'potatodesk-guard-')))
+  allowed = path.join(root, 'allowed')
+  outside = path.join(root, 'outside')
+  home = path.join(root, 'home')
+  fs.mkdirSync(path.join(allowed, 'docs'), { recursive: true })
+  fs.mkdirSync(outside)
+  fs.mkdirSync(path.join(home, '.ssh'), { recursive: true })
+  fs.mkdirSync(path.join(root, 'allowed-evil'))
+  fs.writeFileSync(path.join(allowed, 'note.txt'), 'hello')
+  fs.writeFileSync(path.join(outside, 'secret.txt'), 'secret')
+  fs.writeFileSync(path.join(home, '.ssh', 'id_rsa'), 'key')
+  // 허용 폴더 안에 있지만 밖을 가리키는 링크 (Windows 는 권한이 필요 없는 정션)
+  fs.symlinkSync(outside, path.join(allowed, 'link-out'), isWindows ? 'junction' : 'dir')
+
+  policy = {
+    allowedDirectories: normalizeAllowedDirectories([allowed], home),
+    requireApprovalFor: ['write_file', 'edit_file', 'append_file', 'move_file', 'delete_file', 'run_shell'],
+    blockedCommands: BLOCKED
+  }
+})
+
+afterAll(() => {
+  fs.rmSync(root, { recursive: true, force: true })
+})
+
+const evaluate = (name: string, args: Record<string, unknown>, traits = READ_ONLY) =>
+  evaluateToolCall({ name, args }, policy, traits, home)
+
+describe('경로 정규화', () => {
+  it('~ 를 홈 폴더로 편다', () => {
+    expect(expandHome('~', home)).toBe(home)
+    expect(expandHome('~/Downloads', home)).toBe(path.join(home, 'Downloads'))
+    expect(expandHome('~other/x', home)).toBe('~other/x')
+  })
+
+  it('상대 경로는 기준 폴더 아래로, .. 는 접어서 절대 경로로 만든다', () => {
+    expect(resolveSafePath('docs/a.txt', allowed, home)).toBe(path.join(allowed, 'docs', 'a.txt'))
+    expect(resolveSafePath('docs/../note.txt', allowed, home)).toBe(path.join(allowed, 'note.txt'))
+  })
+
+  it('비어 있거나 문자열이 아니거나 NUL 이 든 경로는 거부한다', () => {
+    expect(() => resolveSafePath('', allowed, home)).toThrow()
+    expect(() => resolveSafePath(42, allowed, home)).toThrow()
+    expect(() => resolveSafePath('note.txt\0.png', allowed, home)).toThrow()
+  })
+
+  it('isInside 는 이름이 비슷한 형제 폴더를 안쪽으로 착각하지 않는다', () => {
+    expect(isInside(path.join(allowed, 'docs'), allowed)).toBe(true)
+    expect(isInside(allowed, allowed)).toBe(true)
+    expect(isInside(path.join(root, 'allowed-evil'), allowed)).toBe(false)
+    expect(isInside(path.join(allowed, '..data'), allowed)).toBe(true)
+    expect(isInside(root, allowed)).toBe(false)
+  })
+
+  it('드라이브 루트는 허용 폴더로 받지 않는다', () => {
+    expect(() => normalizeAllowedDirectories([path.parse(root).root], home)).toThrow()
+    expect(() => normalizeAllowedDirectories([], home)).toThrow()
+  })
+})
+
+describe('허용 폴더 밖 접근 차단', () => {
+  it('허용 폴더 안의 경로는 통과시키고 절대 경로로 바꿔 준다', () => {
+    const decision = evaluate('read_text_file', { path: 'note.txt' })
+    expect(decision).toEqual({ action: 'allow', args: { path: path.join(allowed, 'note.txt') } })
+  })
+
+  it.each([
+    ['../ 로 빠져나가기', '../outside/secret.txt'],
+    ['깊은 ../ 탈출', 'docs/../../outside/secret.txt'],
+    ['역슬래시 ..\\ 탈출', '..\\outside\\secret.txt'],
+    ['홈 폴더의 민감 파일', '~/.ssh/id_rsa'],
+    ['이름이 비슷한 형제 폴더', '../allowed-evil/x.txt']
+  ])('%s 를 차단한다', (_label, target) => {
+    // POSIX 에서 역슬래시는 파일 이름의 일부라 탈출이 아니다.
+    if (!isWindows && target.includes('\\')) return
+    expect(evaluate('read_text_file', { path: target }).action).toBe('block')
+  })
+
+  it('허용 폴더 밖의 절대 경로를 차단한다', () => {
+    expect(evaluate('read_text_file', { path: path.join(outside, 'secret.txt') }).action).toBe('block')
+    expect(evaluate('list_directory', { path: root }).action).toBe('block')
+    expect(evaluate('list_directory', { path: path.parse(root).root }).action).toBe('block')
+  })
+
+  it('링크(심볼릭 링크·정션)를 타고 밖으로 나가는 경로를 차단한다', () => {
+    expect(evaluate('read_text_file', { path: 'link-out/secret.txt' }).action).toBe('block')
+    // 아직 없는 새 파일이라도 부모가 밖을 가리키면 차단
+    expect(evaluate('write_file', { path: 'link-out/new.txt', content: 'x' }, DESTRUCTIVE).action).toBe('block')
+  })
+
+  it('옮기기는 출발지와 목적지를 모두 검사한다', () => {
+    expect(evaluate('move_file', { source: 'note.txt', destination: path.join(outside, 'note.txt') }, DESTRUCTIVE).action).toBe('block')
+    expect(evaluate('move_file', { source: path.join(outside, 'secret.txt'), destination: 'stolen.txt' }, DESTRUCTIVE).action).toBe('block')
+    expect(evaluate('move_file', { source: 'note.txt', destination: 'docs/note.txt' }, DESTRUCTIVE)).toEqual({
+      action: 'ask',
+      args: { source: path.join(allowed, 'note.txt'), destination: path.join(allowed, 'docs', 'note.txt') }
+    })
+  })
+
+  it('경로 배열은 하나라도 밖이면 차단한다', () => {
+    expect(evaluate('read_multiple_files', { paths: ['note.txt', '../outside/secret.txt'] }).action).toBe('block')
+    expect(evaluate('read_multiple_files', { paths: ['note.txt', 'docs'] }).action).toBe('allow')
+  })
+
+  it('처음 보는 도구라도 경로처럼 생긴 인자는 검사한다', () => {
+    expect(evaluate('some_new_tool', { file: path.join(outside, 'secret.txt') }).action).toBe('block')
+    expect(evaluate('some_new_tool', { output_dir: '../outside' }).action).toBe('block')
+    // 경로가 아닌 평범한 값은 건드리지 않는다
+    expect(evaluate('some_new_tool', { target: 'ko', query: '../not-a-path-key' })).toEqual({
+      action: 'allow',
+      args: { target: 'ko', query: '../not-a-path-key' }
+    })
+  })
+
+  it('인자가 객체가 아니면 차단한다', () => {
+    expect(evaluateToolCall({ name: 'read_text_file', args: null as never }, policy, READ_ONLY, home).action).toBe('block')
+    expect(evaluateToolCall({ name: '', args: {} }, policy, READ_ONLY, home).action).toBe('block')
+  })
+
+  it.runIf(isWindows)('Windows: 대소문자만 다른 경로는 같은 폴더로 본다', () => {
+    expect(evaluate('read_text_file', { path: path.join(allowed.toUpperCase(), 'note.txt') }).action).toBe('allow')
+  })
+
+  it.runIf(isWindows)('Windows: 대체 데이터 스트림 · 예약 장치 이름 · 점으로 끝나는 이름을 차단한다', () => {
+    expect(evaluate('read_text_file', { path: 'note.txt:hidden' }).action).toBe('block')
+    expect(evaluate('write_file', { path: 'NUL', content: 'x' }, DESTRUCTIVE).action).toBe('block')
+    expect(evaluate('write_file', { path: 'docs/con.txt', content: 'x' }, DESTRUCTIVE).action).toBe('block')
+    expect(evaluate('write_file', { path: 'note.txt.', content: 'x' }, DESTRUCTIVE).action).toBe('block')
+  })
+
+  it.runIf(isWindows)('Windows: UNC · 다른 드라이브 경로를 차단한다', () => {
+    expect(evaluate('read_text_file', { path: '\\\\server\\share\\x.txt' }).action).toBe('block')
+    const otherDrive = allowed[0].toLowerCase() === 'z' ? 'Y:\\x.txt' : 'Z:\\x.txt'
+    expect(evaluate('read_text_file', { path: otherDrive }).action).toBe('block')
+  })
+})
+
+describe('승인 대상 판정', () => {
+  it('읽기 전용 도구는 승인 없이 통과한다', () => {
+    expect(evaluate('list_directory', { path: '.' }, READ_ONLY).action).toBe('allow')
+  })
+
+  it('requireApprovalFor 에 있는 도구는 승인을 요구한다', () => {
+    expect(evaluate('write_file', { path: 'a.txt', content: 'x' }, DESTRUCTIVE).action).toBe('ask')
+    expect(evaluate('append_file', { path: 'a.txt', content: 'x' }, HARMLESS_WRITE).action).toBe('ask')
+  })
+
+  it('목록에 없어도 파괴적 도구는 항상 승인을 요구한다', () => {
+    const lax: GuardPolicy = { ...policy, requireApprovalFor: [] }
+    expect(evaluateToolCall({ name: 'write_file', args: { path: 'a.txt' } }, lax, DESTRUCTIVE, home).action).toBe('ask')
+    expect(evaluateToolCall({ name: 'delete_file', args: { path: 'a.txt' } }, lax, HARMLESS_WRITE, home).action).toBe('ask')
+    expect(evaluateToolCall({ name: 'run_shell', args: { command: 'echo hi' } }, lax, HARMLESS_WRITE, home).action).toBe('ask')
+  })
+
+  it('성격을 모르는 도구는 파괴적이라고 보고 승인을 요구한다', () => {
+    expect(evaluateToolCall({ name: 'mystery', args: {} }, policy, undefined, home).action).toBe('ask')
+  })
+
+  it('파괴적이지 않은 쓰기(폴더 만들기 등)는 목록에 없으면 통과한다', () => {
+    expect(evaluate('create_directory', { path: 'new-folder' }, HARMLESS_WRITE).action).toBe('allow')
+  })
+})
+
+describe('금지 명령어', () => {
+  it.each([
+    ['rm -rf /', 'rm -rf'],
+    ['rm -fr ./build', 'rm -rf'],
+    ['rm -r -f build', 'rm -rf'],
+    ['rm -Rf build', 'rm -rf'],
+    ['rm --recursive --force build', 'rm -rf'],
+    ['rm -rfv build', 'rm -rf'],
+    ['RM -RF build', 'rm -rf'],
+    ['/bin/rm -rf build', 'rm -rf'],
+    ['\\rm -rf build', 'rm -rf'],
+    ['"rm" -rf build', 'rm -rf'],
+    ['echo ok && rm -rf build', 'rm -rf'],
+    ['ls; rm -rf build', 'rm -rf'],
+    ['echo $(rm -rf build)', 'rm -rf'],
+    ['sh -c "rm -rf build"', 'rm -rf'],
+    ['sudo ls', 'sudo'],
+    ['echo hi | sudo tee x', 'sudo'],
+    ['mkfs.ext4 /dev/sda1'.replace('mkfs.ext4', 'mkfs'), 'mkfs'],
+    ['dd if=/dev/zero of=disk.img', 'dd'],
+    ['Remove-Item -Recurse -Force .\\build', 'Remove-Item -Recurse'],
+    ['remove-item .\\build -rec', 'Remove-Item -Recurse'],
+    ['Remove-Item .\\build -r -fo', 'Remove-Item -Recurse'],
+    ['rd /s /q build', 'rd /s'],
+    ['rd /S/Q build', 'rd /s'],
+    ['rmdir /q /s build', 'rmdir /s'],
+    ['del /s *.tmp', 'del /s'],
+    ['format D:', 'format'],
+    ['C:\\Windows\\System32\\format.com D:', 'format'],
+    ['reg delete HKCU\\Software\\X /f', 'reg delete'],
+    ['shutdown /s /t 0', 'shutdown'],
+    ['shutdown.exe -h now', 'shutdown']
+  ])('%s → %s', (command, expected) => {
+    expect(findBlockedCommand(command, BLOCKED)).toBe(expected)
+  })
+
+  it.each([
+    'ls -la',
+    'rm notes.txt',
+    'rm -r build', // -f 없음: 패턴 "rm -rf" 와 다름
+    'git add .',
+    'echo address',
+    'Get-ChildItem -Recurse',
+    'Remove-Item old.txt',
+    'Get-Date -Format yyyy-MM-dd',
+    'dir /s',
+    'reg query HKCU\\Software',
+    'mkdir sudoku'
+  ])('무해한 명령은 막지 않는다: %s', (command) => {
+    expect(findBlockedCommand(command, BLOCKED)).toBeNull()
+  })
+})
+
+describe('셸 명령 검증 (run_shell)', () => {
+  const shell = (command: string, cwd?: string) =>
+    evaluateToolCall({ name: 'run_shell', args: cwd === undefined ? { command } : { command, cwd } }, policy, DESTRUCTIVE, home)
+
+  it('무해한 명령도 항상 승인을 요구하고, 작업 폴더를 허용 폴더로 고정한다', () => {
+    expect(shell('echo hello')).toEqual({ action: 'ask', args: { command: 'echo hello', cwd: allowed } })
+    expect(shell('echo hello', 'docs')).toEqual({ action: 'ask', args: { command: 'echo hello', cwd: path.join(allowed, 'docs') } })
+  })
+
+  it('허용 폴더 밖을 작업 폴더로 쓰지 못한다', () => {
+    expect(shell('echo hello', outside).action).toBe('block')
+    expect(shell('echo hello', '..').action).toBe('block')
+  })
+
+  it('금지 명령어를 차단한다', () => {
+    expect(shell('rm -rf .').action).toBe('block')
+    expect(shell('echo ok; sudo whoami').action).toBe('block')
+  })
+
+  it('빈 명령을 차단한다', () => {
+    expect(shell('   ').action).toBe('block')
+    expect(evaluateToolCall({ name: 'run_shell', args: {} }, policy, DESTRUCTIVE, home).action).toBe('block')
+  })
+
+  it('허용 폴더 밖을 가리키는 경로가 든 명령을 차단한다', () => {
+    expect(shell('cat ../outside/secret.txt').action).toBe('block')
+    expect(shell('cat ~/.ssh/id_rsa').action).toBe('block')
+    expect(shell(`cat "${path.join(outside, 'secret.txt')}"`).action).toBe('block')
+    expect(shell('cp note.txt --target=../outside/').action).toBe('block')
+    expect(shell('cd .. && ls').action).toBe('block')
+  })
+
+  it('홈·시스템 위치 환경 변수를 쓰는 명령을 차단한다', () => {
+    expect(shell('ls $HOME').action).toBe('block')
+    expect(shell('dir %USERPROFILE%\\Documents').action).toBe('block')
+    expect(shell('Get-ChildItem $env:APPDATA').action).toBe('block')
+  })
+
+  it('허용 폴더 안의 경로는 공백이 있어도 통과한다', () => {
+    const spaced = path.join(allowed, 'my folder')
+    fs.mkdirSync(spaced, { recursive: true })
+    expect(findEscapingPaths(`ls "${spaced}"`, allowed, policy.allowedDirectories, home)).toEqual([])
+    expect(findEscapingPaths('cat docs/a.txt ./note.txt', allowed, policy.allowedDirectories, home)).toEqual([])
+  })
+
+  it.runIf(isWindows)('Windows: cmd 스위치(/s 등)를 경로로 오해하지 않지만 루트 경로는 잡는다', () => {
+    expect(findEscapingPaths('dir /b /a', allowed, policy.allowedDirectories, home)).toEqual([])
+    expect(findEscapingPaths('dir C:\\Windows', allowed, policy.allowedDirectories, home)).toEqual(['C:\\Windows'])
+    expect(findEscapingPaths('cd \\Windows', allowed, policy.allowedDirectories, home)).toEqual(['\\Windows'])
+  })
+})
+
+describe('폴더 정리 계획 (organize_files)', () => {
+  let messy: string
+  const plan = (args: Record<string, unknown>): ReturnType<typeof evaluateToolCall> => evaluateToolCall({ name: 'organize_files', args }, policy, DESTRUCTIVE, home)
+
+  beforeAll(() => {
+    messy = path.join(allowed, 'messy')
+    fs.mkdirSync(path.join(messy, 'sub'), { recursive: true })
+    for (const name of ['a.jpg', 'B.PNG', 'report.pdf', '회의록.docx', 'setup.exe', 'desktop.ini', 'my photo.jpg']) fs.writeFileSync(path.join(messy, name), name)
+    fs.writeFileSync(path.join(messy, 'sub', 'inner.jpg'), 'inner')
+    // 허용 폴더 밖의 파일을 가리키는 링크 (권한이 없어 만들지 못하는 환경에서는 건너뛴다)
+    try {
+      fs.symlinkSync(path.join(outside, 'secret.txt'), path.join(messy, 'link.jpg'), 'file')
+    } catch {
+      // 심볼릭 링크 권한 없음
+    }
+  })
+
+  it('규칙에 맞는 파일만, 가드가 정한 자리로 옮기는 계획을 세우고 승인을 요구한다', () => {
+    const decision = plan({ path: messy, rules: [{ folder: '사진', pattern: '*.jpg, *.png' }, { folder: '문서', pattern: 'pdf docx' }] })
+    expect(decision.action).toBe('ask')
+    if (decision.action === 'block') return
+    const moves = decision.args.moves as { source: string; destination: string }[]
+    expect(moves.map((move) => [path.basename(move.source), path.relative(messy, move.destination)]).sort()).toEqual(
+      [
+        ['B.PNG', path.join('사진', 'B.PNG')],
+        ['a.jpg', path.join('사진', 'a.jpg')],
+        ['my photo.jpg', path.join('사진', 'my photo.jpg')],
+        ['report.pdf', path.join('문서', 'report.pdf')],
+        ['회의록.docx', path.join('문서', '회의록.docx')]
+      ].sort()
+    )
+    expect(decision.args.rules).toEqual([
+      { folder: path.join(messy, '사진'), patterns: ['*.jpg', '*.png'], count: 3 },
+      { folder: path.join(messy, '문서'), patterns: ['*.pdf', '*.docx'], count: 2 }
+    ])
+    // 규칙에 없는 파일은 그대로 두고, 하위 폴더·링크·시스템 파일은 대상이 아니다
+    expect(decision.args.unmatched).toBe(1)
+    expect(decision.args.unmatchedSamples).toEqual(['setup.exe'])
+    expect(moves.some((move) => /inner\.jpg|link\.jpg|desktop\.ini/.test(move.source))).toBe(false)
+    // 계획을 세우는 것만으로는 아무것도 옮겨지지 않는다
+    expect(fs.existsSync(path.join(messy, 'a.jpg'))).toBe(true)
+    expect(fs.existsSync(path.join(messy, '사진'))).toBe(false)
+  })
+
+  it('파일마다 위에서부터 먼저 맞는 규칙 하나만 적용한다', () => {
+    const decision = plan({ path: messy, rules: [{ folder: 'first', pattern: 'a.*' }, { folder: 'rest', pattern: '*' }] })
+    if (decision.action === 'block') throw new Error(decision.reason)
+    const moves = decision.args.moves as { source: string; destination: string }[]
+    expect(path.relative(messy, moves.find((move) => move.source.endsWith('a.jpg'))!.destination)).toBe(path.join('first', 'a.jpg'))
+    expect(moves.filter((move) => move.source.endsWith('a.jpg'))).toHaveLength(1)
+    expect(decision.args.unmatched).toBe(0)
+  })
+
+  it('허용 폴더 밖으로 옮기는 규칙은 차단한다', () => {
+    for (const folder of [outside, '../../outside', '..\\..\\outside', path.join(allowed, 'link-out'), '~/.ssh']) {
+      const decision = plan({ path: messy, rules: [{ folder, pattern: '*.jpg' }] })
+      expect(decision.action, folder).toBe('block')
+    }
+  })
+
+  it('허용 폴더 밖을 정리하라는 요청은 차단한다', () => {
+    expect(plan({ path: outside, rules: [{ folder: 'x', pattern: '*' }] }).action).toBe('block')
+    expect(plan({ path: path.join(allowed, 'link-out'), rules: [{ folder: 'x', pattern: '*' }] }).action).toBe('block')
+  })
+
+  it('경로가 섞인 패턴이나 빈 규칙은 차단한다', () => {
+    for (const pattern of ['../*.txt', 'sub/*.jpg', 'C:\\Windows\\*', '']) {
+      expect(plan({ path: messy, rules: [{ folder: 'x', pattern }] }).action, pattern).toBe('block')
+    }
+    expect(plan({ path: messy, rules: 'not json' }).action).toBe('block')
+    expect(plan({ path: messy, rules: { folder: 'x', pattern: '*' } }).action).toBe('block')
+  })
+
+  it('규칙을 주지 않으면 기본 분류(사진·문서·설치 파일 …)로 나눈다', () => {
+    for (const args of [{ path: messy }, { path: messy, rules: [] }, { path: messy, rules: null }]) {
+      const decision = plan(args)
+      expect(decision.action).toBe('ask')
+      if (decision.action === 'block') continue
+      const moves = decision.args.moves as { source: string; destination: string }[]
+      const placed = Object.fromEntries(moves.map((move) => [path.basename(move.source), path.basename(path.dirname(move.destination))]))
+      expect(placed).toEqual({ 'a.jpg': '사진', 'B.PNG': '사진', 'my photo.jpg': '사진', 'report.pdf': '문서', '회의록.docx': '문서', 'setup.exe': '설치 파일' })
+      expect(moves.every((move) => path.dirname(path.dirname(move.destination)) === messy)).toBe(true)
+      expect(decision.args.unmatched).toBe(0)
+    }
+  })
+
+  it('옮길 파일이 없으면 승인 없이 끝난다 (아무것도 바뀌지 않으므로)', () => {
+    const decision = plan({ path: messy, rules: [{ folder: '음악', pattern: '*.mp3' }] })
+    expect(decision.action).toBe('allow')
+    if (decision.action !== 'block') expect(decision.args.moves).toEqual([])
+  })
+
+  it('모델이 JSON 문자열이나 다른 키 이름으로 줘도 같은 계획이 된다', () => {
+    const decision = plan({ path: messy, rules: JSON.stringify([{ destination: '사진', extensions: ['jpg', '.png'] }]) })
+    expect(decision.action).toBe('ask')
+    if (decision.action !== 'block') expect(decision.args.moves).toHaveLength(3)
+  })
+})
+
+describe('HITL 승인과 실행 티켓', () => {
+  const writeCall = { name: 'write_file', args: { path: 'a.txt', content: 'x' } }
+
+  it('승인 전에는 티켓이 나오지 않고, 승인하면 검증된 인자로 티켓이 나온다', async () => {
+    const guard = new Guard(policy, home)
+    let requestId = ''
+    let settled = false
+    const pending = guard
+      .authorize(writeCall, DESTRUCTIVE, { onApprovalNeeded: (id) => (requestId = id) })
+      .then((result) => ((settled = true), result))
+
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    expect(requestId).not.toBe('')
+    expect(settled).toBe(false)
+    expect(guard.pendingApprovals).toBe(1)
+
+    expect(guard.respond(requestId, true)).toBe(true)
+    const result = await pending
+    expect(result.status).toBe('allowed')
+    if (result.status !== 'allowed') return
+    expect(result.ticket).toMatchObject({ tool: 'write_file', approval: 'user', args: { path: path.join(allowed, 'a.txt') } })
+    expect(guard.pendingApprovals).toBe(0)
+  })
+
+  it('거절하면 티켓이 나오지 않는다', async () => {
+    const guard = new Guard(policy, home)
+    const pending = guard.authorize(writeCall, DESTRUCTIVE, { onApprovalNeeded: (id) => guard.respond(id, false) })
+    expect((await pending).status).toBe('denied')
+  })
+
+  it('true 가 아닌 응답은 승인으로 치지 않는다', async () => {
+    const guard = new Guard(policy, home)
+    const pending = guard.authorize(writeCall, DESTRUCTIVE, {
+      onApprovalNeeded: (id) => guard.respond(id, 'yes' as unknown as boolean)
+    })
+    expect((await pending).status).toBe('denied')
+  })
+
+  it('모르는 요청 ID · 이미 처리된 요청에는 반응하지 않는다', async () => {
+    const guard = new Guard(policy, home)
+    expect(guard.respond('no-such-request', true)).toBe(false)
+    let requestId = ''
+    const pending = guard.authorize(writeCall, DESTRUCTIVE, { onApprovalNeeded: (id) => (requestId = id) })
+    expect(guard.respond(requestId, false)).toBe(true)
+    expect(guard.respond(requestId, true)).toBe(false)
+    expect((await pending).status).toBe('denied')
+  })
+
+  it('작업을 중단하면 대기 중인 승인은 거절로 끝난다', async () => {
+    const guard = new Guard(policy, home)
+    const controller = new AbortController()
+    const pending = guard.authorize(writeCall, DESTRUCTIVE, { signal: controller.signal, onApprovalNeeded: () => undefined })
+    controller.abort()
+    expect((await pending).status).toBe('denied')
+    expect(guard.pendingApprovals).toBe(0)
+
+    const another = guard.authorize(writeCall, DESTRUCTIVE, { onApprovalNeeded: () => undefined })
+    guard.cancelPending()
+    expect((await another).status).toBe('denied')
+  })
+
+  it('승인 카드를 띄우지 못하면 거절로 처리한다', async () => {
+    const guard = new Guard(policy, home)
+    const result = await guard.authorize(writeCall, DESTRUCTIVE, {
+      onApprovalNeeded: () => {
+        throw new Error('창이 닫혔습니다')
+      }
+    })
+    expect(result.status).toBe('denied')
+  })
+
+  it('차단된 호출은 승인 요청조차 만들지 않는다', async () => {
+    const guard = new Guard(policy, home)
+    let asked = false
+    const result = await guard.authorize(
+      { name: 'write_file', args: { path: '../outside/x.txt', content: 'x' } },
+      DESTRUCTIVE,
+      { onApprovalNeeded: () => (asked = true) }
+    )
+    expect(result.status).toBe('blocked')
+    expect(asked).toBe(false)
+  })
+
+  it('티켓은 한 번만 쓸 수 있고, 위조한 티켓은 받지 않는다', async () => {
+    const guard = new Guard(policy, home)
+    const result = await guard.authorize({ name: 'list_directory', args: { path: '.' } }, READ_ONLY, {
+      onApprovalNeeded: () => undefined
+    })
+    expect(result.status).toBe('allowed')
+    if (result.status !== 'allowed') return
+    expect(result.ticket.approval).toBe('auto')
+    expect(guard.redeem(result.ticket)).toBe(true)
+    expect(guard.redeem(result.ticket)).toBe(false)
+
+    const forged: GuardTicket = { tool: 'write_file', args: { path: path.join(outside, 'x.txt') }, approval: 'user' }
+    expect(guard.redeem(forged)).toBe(false)
+    expect(guard.redeem({ ...result.ticket })).toBe(false)
+  })
+})

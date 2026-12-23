@@ -1,0 +1,135 @@
+/** 승인 카드에 보여 줄 "실행 내용 미리보기"를 만든다. */
+import fs from 'node:fs'
+import { baseName, describeTool, folderName, parentPath, shortenPath } from '@shared/toolLabels'
+import type { ApprovalDetail, ApprovalRequest } from '@shared/types'
+
+const PREVIEW_LINES = 12
+const PREVIEW_CHARS = 700
+
+function preview(content: string): { value: string; note: string } {
+  const lines = content.split(/\r?\n/)
+  let value = lines.slice(0, PREVIEW_LINES).join('\n')
+  if (value.length > PREVIEW_CHARS) value = value.slice(0, PREVIEW_CHARS)
+  const cut = value.length < content.length
+  return {
+    value: cut ? value + '\n…' : value,
+    note: `${lines.length.toLocaleString('ko-KR')}줄 · ${content.length.toLocaleString('ko-KR')}자`
+  }
+}
+
+function clip(value: string, max: number): string {
+  return value.length > max ? value.slice(0, max) + '…' : value
+}
+
+function str(value: unknown): string {
+  return typeof value === 'string' ? value : ''
+}
+
+function exists(target: string): boolean {
+  try {
+    return fs.existsSync(target)
+  } catch {
+    return false
+  }
+}
+
+export function buildApprovalRequest(
+  requestId: string,
+  callId: string,
+  tool: string,
+  args: Record<string, unknown>,
+  home: string
+): ApprovalRequest {
+  const description = describeTool(tool, args)
+  const show = (value: unknown): string => shortenPath(str(value), home)
+  const details: ApprovalDetail[] = []
+  let summary = description.label
+
+  switch (tool) {
+    case 'write_file': {
+      const content = str(args.content)
+      const { value, note } = preview(content)
+      details.push({ kind: 'path', label: '파일', value: show(args.path) })
+      if (exists(str(args.path))) details.push({ kind: 'warning', value: '이미 있는 파일이에요. 내용을 덮어씁니다.' })
+      details.push({ kind: 'code', label: '쓸 내용', value, note })
+      summary = `${baseName(str(args.path))} 파일을 ${exists(str(args.path)) ? '덮어써요' : '새로 만들어요'}`
+      break
+    }
+    case 'append_file': {
+      const { value, note } = preview(str(args.content))
+      details.push({ kind: 'path', label: '파일', value: show(args.path) })
+      details.push({ kind: 'code', label: '덧붙일 내용', value, note })
+      summary = `${baseName(str(args.path))} 끝에 내용을 덧붙여요`
+      break
+    }
+    case 'edit_file': {
+      details.push({ kind: 'path', label: '파일', value: show(args.path) })
+      const edits = Array.isArray(args.edits) ? args.edits : []
+      edits.slice(0, 3).forEach((edit, index) => {
+        const item = (edit ?? {}) as Record<string, unknown>
+        details.push({
+          kind: 'diff',
+          label: edits.length > 1 ? `수정 ${index + 1}` : '수정',
+          removed: clip(str(item.oldText), 320),
+          added: clip(str(item.newText), 320)
+        })
+      })
+      if (edits.length > 3) details.push({ kind: 'warning', value: `이 밖에 ${edits.length - 3}곳을 더 고쳐요.` })
+      summary = `${baseName(str(args.path))} 파일 ${edits.length || ''}곳을 고쳐요`.replace('  ', ' ')
+      break
+    }
+    case 'move_file':
+    case 'copy_file': {
+      const source = str(args.source)
+      const destination = str(args.destination)
+      details.push({ kind: 'path', label: '지금 위치', value: show(source) })
+      details.push({ kind: 'path', label: tool === 'copy_file' ? '복사할 위치' : '옮길 위치', value: show(destination) })
+      if (description.title === '이름 바꾸기') summary = `${baseName(source)} → ${baseName(destination)}`
+      else summary = `${baseName(source)} 파일을 ${folderName(parentPath(destination))} 폴더로 ${tool === 'copy_file' ? '복사해요' : '옮겨요'}`
+      break
+    }
+    case 'organize_files': {
+      const moves = (Array.isArray(args.moves) ? args.moves : []) as { source: string; destination: string }[]
+      const rules = (Array.isArray(args.rules) ? args.rules : []) as { folder: string; patterns: string[]; count: number }[]
+      const used = rules.filter((rule) => rule.count > 0)
+      const lines = used.map((rule) => {
+        const names = moves.filter((move) => parentPath(move.destination).toLowerCase() === rule.folder.toLowerCase()).map((move) => baseName(move.source))
+        const shown = names.slice(0, 2).join(', ') + (names.length > 2 ? ` 외 ${names.length - 2}개` : '')
+        return `${folderName(rule.folder)} ← ${rule.count}개  ·  ${shown}`
+      })
+      details.push({ kind: 'path', label: '정리할 폴더', value: show(args.path) })
+      details.push({ kind: 'code', label: '옮길 내용', value: lines.join('\n'), note: `파일 ${moves.length.toLocaleString('ko-KR')}개` })
+      const unmatched = typeof args.unmatched === 'number' ? args.unmatched : 0
+      const deferred = typeof args.deferred === 'number' ? args.deferred : 0
+      if (deferred > 0) details.push({ kind: 'warning', value: `한 번에 ${moves.length}개까지만 옮겨요. 나머지 ${deferred}개는 다시 정리해야 해요.` })
+      else if (unmatched > 0) details.push({ kind: 'warning', value: `규칙에 해당하지 않는 파일 ${unmatched}개는 그대로 둬요.` })
+      summary = `${folderName(str(args.path))} 폴더의 파일 ${moves.length}개를 ${used.length}개 폴더로 나눠 옮겨요`
+      break
+    }
+    case 'delete_file':
+    case 'delete_directory': {
+      details.push({ kind: 'path', label: '대상', value: show(args.path) })
+      details.push({ kind: 'warning', value: '휴지통으로 보내요. 필요하면 휴지통에서 되살릴 수 있어요.' })
+      summary = `${baseName(str(args.path))} 항목을 휴지통으로 보내요`
+      break
+    }
+    case 'run_shell': {
+      details.push({ kind: 'code', label: '명령', value: clip(str(args.command), 1200) })
+      details.push({ kind: 'path', label: '실행 위치', value: show(args.cwd) })
+      summary = '이 PC에서 명령을 실행해요'
+      break
+    }
+    default: {
+      let json: string
+      try {
+        json = JSON.stringify(args, null, 2)
+      } catch {
+        json = String(args)
+      }
+      details.push({ kind: 'code', label: '인자', value: clip(json, 900) })
+      summary = `${tool} 도구를 실행해요`
+    }
+  }
+
+  return { requestId, callId, tool, kind: description.kind, title: description.title, summary, details }
+}
