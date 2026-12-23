@@ -57,6 +57,28 @@ describe('config.yaml', () => {
   })
 })
 
+describe('읽기 · 새 파일 범위 설정', () => {
+  it('기본값은 좁다: 읽기도 허용 폴더 안에서만, 새 파일도 허용 폴더 어디든', () => {
+    const { security } = parseConfig({}, dir)
+    expect(security.readAccess).toBe('allowed')
+    expect(security.outputDirectories).toBeUndefined()
+    expect(security.readBlockedPaths).toContain(path.join(dir, '.ssh'))
+    expect(security.requireApprovalFor).toContain('copy_file')
+  })
+
+  it('새 파일 폴더는 절대 경로로 풀리고, 허용 폴더 안이어야 한다', () => {
+    const { security } = parseConfig({ security: { readAccess: 'everywhere', outputDirectories: ['~/Desktop/AI_Workspace'] } }, dir)
+    expect(security.readAccess).toBe('everywhere')
+    expect(security.outputDirectories).toEqual([path.join(dir, 'Desktop', 'AI_Workspace')])
+    expect(() => parseConfig({ security: { outputDirectories: ['~/Documents'] } }, dir)).toThrow(/allowedDirectories 안/)
+    expect(() => parseConfig({ security: { readAccess: 'all' } }, dir)).toThrow()
+  })
+
+  it('읽기 차단 목록은 비울 수 있다', () => {
+    expect(parseConfig({ security: { readBlockedPaths: [] } }, dir).security.readBlockedPaths).toEqual([])
+  })
+})
+
 describe('감자 크기·자리 설정', () => {
   it('기본값은 조금 작은 감자, 오른쪽 아래 자리다', () => {
     const config = parseConfig({}, dir)

@@ -8,9 +8,9 @@ import { load } from 'js-yaml'
 import { z } from 'zod'
 import { POTATO_SCALE_DEFAULT, POTATO_SCALE_MAX, POTATO_SCALE_MIN } from '@shared/layout'
 import type { SeasonOverride } from '@shared/types'
-import { normalizeAllowedDirectories } from './guard'
+import { DEFAULT_READ_BLOCKED, isPathAllowed, normalizeAllowedDirectories, normalizeReadBlocked } from './guard'
 
-export const DEFAULT_REQUIRE_APPROVAL = ['write_file', 'edit_file', 'append_file', 'move_file', 'delete_file', 'run_shell']
+export const DEFAULT_REQUIRE_APPROVAL = ['write_file', 'edit_file', 'append_file', 'copy_file', 'move_file', 'delete_file', 'run_shell']
 
 export const DEFAULT_BLOCKED_COMMANDS = [
   'rm -rf',
@@ -95,7 +95,14 @@ export const ConfigSchema = z.object({
     .prefault({}),
   security: z
     .object({
+      /** 읽기 범위. everywhere = 이 PC 의 디스크 전체, allowed = allowedDirectories 안에서만 */
+      readAccess: z.enum(['allowed', 'everywhere']).default('allowed'),
+      /** readAccess 가 everywhere 여도 읽지 않는 곳 (비밀번호·인증 키 보관소) */
+      readBlockedPaths: z.array(z.string()).default([...DEFAULT_READ_BLOCKED]),
+      /** 파일을 옮기고 지울 수 있는 폴더 (정리) */
       allowedDirectories: z.array(z.string().min(1)).min(1).default(['~/Downloads', '~/Desktop/AI_Workspace']),
+      /** 새 파일을 만들 수 있는 폴더. 생략하면 allowedDirectories 와 같다. allowedDirectories 안이어야 한다 */
+      outputDirectories: z.array(z.string().min(1)).min(1).optional(),
       requireApprovalFor: z.array(z.string()).default(DEFAULT_REQUIRE_APPROVAL),
       blockedCommands: z.array(z.string()).default(DEFAULT_BLOCKED_COMMANDS)
     })
@@ -123,7 +130,14 @@ function describeError(error: unknown): string {
 
 export function parseConfig(raw: unknown, home: string = os.homedir()): AppConfig {
   const config = ConfigSchema.parse(raw ?? {})
-  config.security.allowedDirectories = normalizeAllowedDirectories(config.security.allowedDirectories, home)
+  const { security } = config
+  security.allowedDirectories = normalizeAllowedDirectories(security.allowedDirectories, home)
+  security.readBlockedPaths = normalizeReadBlocked(security.readBlockedPaths, home)
+  if (security.outputDirectories) {
+    security.outputDirectories = normalizeAllowedDirectories(security.outputDirectories, home)
+    const stray = security.outputDirectories.find((dir) => !isPathAllowed(dir, security.allowedDirectories))
+    if (stray) throw new Error(`security.outputDirectories: ${stray} 은(는) allowedDirectories 안에 있어야 합니다`)
+  }
   return config
 }
 

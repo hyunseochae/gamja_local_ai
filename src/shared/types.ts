@@ -61,8 +61,12 @@ export interface Bootstrap {
   seasonOverride: SeasonOverride
   overlay: OverlayState
   model: string
-  /** 절대 경로로 풀린 허용 폴더 */
+  /** 파일을 옮기고 지울 수 있는 폴더 (절대 경로) */
   allowedDirectories: string[]
+  /** 새 파일을 만들 수 있는 폴더 (절대 경로) */
+  outputDirectories: string[]
+  /** 읽기는 이 PC 의 어느 폴더든 되는가 */
+  readEverywhere: boolean
   configPath: string | null
   /** 설정 파일에 문제가 있으면 그 설명. 이때 에이전트는 실행되지 않는다. */
   configError?: string

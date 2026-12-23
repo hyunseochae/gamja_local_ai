@@ -186,7 +186,9 @@ function Welcome({
 }): React.JSX.Element {
   const folders = bootstrap?.allowedDirectories ?? []
   const first = folders[0] ? folderName(folders[0]) : '다운로드'
-  const last = folders.length > 1 ? folderName(folders[folders.length - 1]) : first
+  // 메모는 새 파일을 만들 수 있는 폴더에
+  const output = bootstrap?.outputDirectories[0] ?? folders[folders.length - 1]
+  const last = output ? folderName(output) : first
   const suggestions: { icon: LucideIcon; text: string }[] = [
     { icon: FolderOpen, text: `${first} 폴더에 뭐가 있는지 보여줘` },
     { icon: Sparkles, text: `${first} 폴더를 종류별로 정리해줘` },

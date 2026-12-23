@@ -10,6 +10,7 @@ import {
   findEscapingPaths,
   isInside,
   normalizeAllowedDirectories,
+  normalizeReadBlocked,
   resolveSafePath,
   type GuardPolicy,
   type GuardTicket
@@ -406,6 +407,132 @@ describe('폴더 정리 계획 (organize_files)', () => {
     const decision = plan({ path: messy, rules: JSON.stringify([{ destination: '사진', extensions: ['jpg', '.png'] }]) })
     expect(decision.action).toBe('ask')
     if (decision.action !== 'block') expect(decision.args.moves).toHaveLength(3)
+  })
+})
+
+describe('읽기 · 정리 · 새로 만들기 범위', () => {
+  let workspace: string
+  let wide: GuardPolicy
+  const decide = (name: string, args: Record<string, unknown>, traits = DESTRUCTIVE): ReturnType<typeof evaluateToolCall> =>
+    evaluateToolCall({ name, args }, wide, traits, home)
+  const reason = (decision: ReturnType<typeof evaluateToolCall>): string => (decision.action === 'block' ? decision.reason : '')
+
+  beforeAll(() => {
+    workspace = path.join(allowed, 'workspace')
+    fs.mkdirSync(workspace, { recursive: true })
+    wide = {
+      ...policy,
+      requireApprovalFor: [...policy.requireApprovalFor, 'copy_file'],
+      // 읽기는 어디든, 정리는 allowed 안, 새 파일은 allowed/workspace 안에만
+      outputDirectories: normalizeAllowedDirectories([workspace], home),
+      readEverywhere: true,
+      readBlocked: normalizeReadBlocked(['~/.ssh'], home)
+    }
+  })
+
+  it('읽기 전용 도구는 허용 폴더 밖의 파일도 읽을 수 있다', () => {
+    const file = path.join(outside, 'secret.txt')
+    expect(decide('read_text_file', { path: file }, READ_ONLY)).toEqual({ action: 'allow', args: { path: file } })
+    expect(decide('list_directory', { path: outside }, READ_ONLY).action).toBe('allow')
+    expect(decide('search_files', { path: root, pattern: '*.txt' }, READ_ONLY).action).toBe('allow')
+    expect(decide('get_file_info', { path: file }, READ_ONLY).action).toBe('allow')
+    // 링크를 거쳐도 마찬가지 (읽기는 밖이어도 된다)
+    expect(decide('read_text_file', { path: path.join(allowed, 'link-out', 'secret.txt') }, READ_ONLY).action).toBe('allow')
+  })
+
+  it('읽기 범위를 넓히지 않았으면 밖은 여전히 읽지 못한다', () => {
+    const narrow = { ...wide, readEverywhere: false }
+    const decision = evaluateToolCall({ name: 'read_text_file', args: { path: path.join(outside, 'secret.txt') } }, narrow, READ_ONLY, home)
+    expect(decision.action).toBe('block')
+    expect(reason(decision)).toContain('허용된 폴더 밖')
+  })
+
+  it('비밀번호·인증 키 보관소는 읽지 않는다 (링크로 돌아가도)', () => {
+    const key = path.join(home, '.ssh', 'id_rsa')
+    expect(reason(decide('read_text_file', { path: key }, READ_ONLY))).toContain('인증 정보')
+    expect(reason(decide('read_text_file', { path: '~/.ssh/id_rsa' }, READ_ONLY))).toContain('인증 정보')
+    expect(decide('list_directory', { path: path.join(home, '.ssh') }, READ_ONLY).action).toBe('block')
+    expect(decide('copy_file', { source: key, destination: path.join(workspace, 'k.txt') }).action).toBe('block')
+    const detour = path.join(outside, 'link-ssh')
+    fs.symlinkSync(path.join(home, '.ssh'), detour, isWindows ? 'junction' : 'dir')
+    expect(decide('read_text_file', { path: path.join(detour, 'id_rsa') }, READ_ONLY).action).toBe('block')
+  })
+
+  it.runIf(isWindows)('네트워크·장치 경로는 파일시스템에 닿기 전에 거부한다', () => {
+    const started = Date.now()
+    for (const target of ['\\\\192.0.2.1\\share\\x.txt', '//192.0.2.1/share/x.txt', '\\\\?\\C:\\Windows\\win.ini', '\\\\.\\PhysicalDrive0']) {
+      expect(decide('read_text_file', { path: target }, READ_ONLY).action, target).toBe('block')
+      expect(decide('write_file', { path: target, content: 'x' }).action, target).toBe('block')
+    }
+    expect(decide('run_shell', { command: 'type \\\\192.0.2.1\\share\\x.txt' }).action).toBe('block')
+    expect(new Guard(wide, home).canRead('\\\\192.0.2.1\\share\\x.txt')).toBe(false)
+    // 접속을 시도했다면 응답 없는 주소라 한참 걸린다
+    expect(Date.now() - started).toBeLessThan(1500)
+  })
+
+  it('새 파일은 정해 둔 폴더 안에만 만들 수 있다', () => {
+    expect(decide('write_file', { path: path.join(workspace, 'new.txt'), content: 'x' }).action).toBe('ask')
+    expect(decide('append_file', { path: path.join(workspace, 'log.txt'), content: 'x' }).action).toBe('ask')
+    // 정리할 수 있는 폴더라도 새 파일은 만들지 못한다
+    const inAllowed = decide('write_file', { path: path.join(allowed, 'new.txt'), content: 'x' })
+    expect(reason(inAllowed)).toContain('새 파일은')
+    expect(reason(inAllowed)).toContain(workspace)
+    // 읽기만 되는 곳에는 당연히 못 만든다
+    expect(reason(decide('write_file', { path: path.join(outside, 'new.txt'), content: 'x' }))).toContain('새 파일은')
+    expect(decide('append_file', { path: path.join(outside, 'secret.txt'), content: 'x' }).action).toBe('block')
+    expect(decide('edit_file', { path: path.join(allowed, 'note.txt'), edits: [] }).action).toBe('block')
+    // 작업 폴더에서 밖으로 나가는 경로
+    expect(decide('write_file', { path: path.join(workspace, '..', '..', 'outside', 'x.txt'), content: 'x' }).action).toBe('block')
+  })
+
+  it('복사는 어디서든 읽어 오되, 새 파일을 만들 수 있는 폴더로만', () => {
+    const source = path.join(outside, 'secret.txt')
+    const ok = decide('copy_file', { source, destination: path.join(workspace, 'copy.txt') }, HARMLESS_WRITE)
+    expect(ok).toEqual({ action: 'ask', args: { source, destination: path.join(workspace, 'copy.txt') } })
+    expect(decide('copy_file', { source, destination: path.join(allowed, 'copy.txt') }, HARMLESS_WRITE).action).toBe('block')
+    expect(decide('copy_file', { source: path.join(workspace, 'a.txt'), destination: path.join(outside, 'a.txt') }, HARMLESS_WRITE).action).toBe('block')
+  })
+
+  it('옮기기·폴더 만들기·휴지통은 정리할 수 있는 폴더 안에서만', () => {
+    expect(decide('move_file', { source: path.join(allowed, 'note.txt'), destination: path.join(allowed, 'docs', 'note.txt') }).action).toBe('ask')
+    expect(decide('create_directory', { path: path.join(allowed, 'new-folder') }, HARMLESS_WRITE).action).toBe('allow')
+    expect(decide('delete_file', { path: path.join(allowed, 'note.txt') }).action).toBe('ask')
+    // 밖의 파일은 읽을 수는 있어도 옮기거나 지울 수 없다
+    const moveOut = decide('move_file', { source: path.join(outside, 'secret.txt'), destination: path.join(workspace, 'secret.txt') })
+    expect(reason(moveOut)).toContain('읽기만 할 수 있는 위치')
+    expect(decide('move_file', { source: path.join(allowed, 'note.txt'), destination: path.join(outside, 'note.txt') }).action).toBe('block')
+    expect(decide('delete_file', { path: path.join(outside, 'secret.txt') }).action).toBe('block')
+    expect(decide('create_directory', { path: path.join(outside, 'new-folder') }, HARMLESS_WRITE).action).toBe('block')
+    expect(decide('organize_files', { path: outside }).action).toBe('block')
+    expect(decide('organize_files', { path: allowed, rules: [{ folder: outside, pattern: '*' }] }).action).toBe('block')
+  })
+
+  it('셸 명령은 새 파일을 만들 수 있는 폴더 안에 갇힌다', () => {
+    const inside = decide('run_shell', { command: 'echo hi' })
+    expect(inside).toEqual({ action: 'ask', args: { command: 'echo hi', cwd: workspace } })
+    expect(decide('run_shell', { command: 'echo hi', cwd: allowed }).action).toBe('block')
+    expect(decide('run_shell', { command: 'echo hi', cwd: outside }).action).toBe('block')
+    // 정리할 수 있는 폴더도, 읽기만 되는 폴더도 명령에서 가리킬 수 없다
+    expect(decide('run_shell', { command: `type ${isWindows ? '..\\note.txt' : '../note.txt'}` }).action).toBe('block')
+    expect(decide('run_shell', { command: `type "${path.join(outside, 'secret.txt')}"` }).action).toBe('block')
+  })
+
+  it('모르는 도구의 경로 인자는 읽기 전용이면 읽기 범위, 아니면 가장 좁은 범위로 본다', () => {
+    const file = path.join(outside, 'secret.txt')
+    expect(evaluateToolCall({ name: 'peek', args: { filePath: file } }, wide, READ_ONLY, home).action).toBe('allow')
+    expect(evaluateToolCall({ name: 'stamp', args: { filePath: file } }, wide, DESTRUCTIVE, home).action).toBe('block')
+    expect(evaluateToolCall({ name: 'stamp', args: { filePath: path.join(allowed, 'note.txt') } }, wide, DESTRUCTIVE, home).action).toBe('block')
+    expect(evaluateToolCall({ name: 'stamp', args: { filePath: path.join(workspace, 'x.txt') } }, wide, DESTRUCTIVE, home).action).toBe('ask')
+    expect(evaluateToolCall({ name: 'stamp', args: { filePath: file } }, wide, undefined, home).action).toBe('block')
+  })
+
+  it('canRead 는 하위 항목을 훑을 때 같은 기준으로 답한다', () => {
+    const guard = new Guard(wide, home)
+    expect(guard.canRead(path.join(outside, 'secret.txt'))).toBe(true)
+    expect(guard.canRead(path.join(home, '.ssh', 'id_rsa'))).toBe(false)
+    expect(guard.canRead(path.join(home, '.ssh'))).toBe(false)
+    expect(new Guard(policy, home).canRead(path.join(outside, 'secret.txt'))).toBe(false)
+    expect(new Guard(policy, home).canRead(path.join(allowed, 'note.txt'))).toBe(true)
   })
 })
 

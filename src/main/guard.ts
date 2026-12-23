@@ -1,7 +1,8 @@
 /**
  * 보안 가드 — 모든 도구 실행이 반드시 거치는 단일 관문.
  *
- *  1. 경로 검증: path.resolve + realpath 로 정규화한 뒤 allowedDirectories 안인지 확인
+ *  1. 경로 검증: path.resolve + realpath 로 정규화한 뒤, 그 도구가 하려는 일(읽기·정리·새로 만들기)에
+ *     허용된 범위 안인지 확인
  *  2. 셸 명령 검증: 금지 명령어 · 허용 폴더 밖을 가리키는 경로 차단
  *  3. HITL: 승인 대상 도구는 사용자가 채팅창에서 [승인]을 누를 때까지 대기
  *  4. 통과한 호출에만 1회용 실행 티켓을 발급 (티켓 없이는 도구가 실행되지 않는다)
@@ -21,12 +22,27 @@ export class GuardError extends Error {
   }
 }
 
+/**
+ * 경로 권한은 세 겹이다. 안쪽일수록 좁다.
+ *   읽기        readEverywhere 면 이 PC 의 디스크 전체(readBlocked 제외), 아니면 allowedDirectories 안
+ *   정리        allowedDirectories 안 — 옮기기 · 폴더 만들기 · 휴지통
+ *   새로 만들기  outputDirectories 안 — 파일 쓰기 · 복사해 넣기 · 셸 명령
+ */
 export interface GuardPolicy {
-  /** 정규화된 절대 경로 (normalizeAllowedDirectories 결과) */
+  /** 파일을 옮기고 지울 수 있는 폴더. 정규화된 절대 경로 (normalizeAllowedDirectories 결과) */
   allowedDirectories: string[]
+  /** 새 파일을 만들 수 있는 폴더 (정규화된 절대 경로). 없으면 allowedDirectories 와 같다 */
+  outputDirectories?: string[]
+  /** 참이면 읽기 전용 도구는 이 PC 의 어느 폴더든 읽을 수 있다 */
+  readEverywhere?: boolean
+  /** readEverywhere 여도 읽지 않는 곳 (비밀번호·인증 키 보관소). 정규화된 절대 경로 */
+  readBlocked?: string[]
   requireApprovalFor: string[]
   blockedCommands: string[]
 }
+
+/** 경로 인자가 쓰이는 용도 */
+export type PathRole = 'read' | 'manage' | 'create'
 
 export interface ToolCall {
   name: string
@@ -111,13 +127,31 @@ function readDanglingLink(candidate: string): string | null {
 /**
  * 도구 인자로 들어온 경로를 정규화한다.
  * `~` 확장 → baseDir 기준 절대 경로화(`..` 제거) → 심볼릭 링크 해소.
+ *
+ * Windows 의 네트워크·장치 경로(`\\서버\공유`, `\\?\…`)는 파일시스템을 건드리기 전에 거부한다.
+ * 실경로를 확인하는 것만으로도 그 서버에 접속하게 되어(로그인 정보까지 건네며) 로컬 전용 원칙이 깨지기 때문이다.
+ * 허용 폴더 자체가 네트워크 공유에 있는 경우만 예외로, networkRoots(허용 폴더들) 안의 경로는 받는다.
  */
-export function resolveSafePath(input: unknown, baseDir: string, home: string = os.homedir()): string {
+export function resolveSafePath(
+  input: unknown,
+  baseDir: string,
+  home: string = os.homedir(),
+  networkRoots: readonly string[] = []
+): string {
   if (typeof input !== 'string' || input.trim() === '') throw new GuardError('경로가 비어 있거나 문자열이 아닙니다')
   if (input.includes('\0')) throw new GuardError('경로에 사용할 수 없는 문자가 들어 있습니다')
   const expanded = expandHome(input.trim(), home)
   assertPlainPath(expanded)
-  return realpathOfExistingPrefix(path.resolve(baseDir, expanded))
+  const absolute = path.resolve(baseDir, expanded)
+  if (process.platform === 'win32' && absolute.startsWith('\\\\') && !networkRoots.some((root) => isInside(absolute, root))) {
+    throw new GuardError(`네트워크·장치 경로는 사용할 수 없습니다: ${input.trim()}`)
+  }
+  return realpathOfExistingPrefix(absolute)
+}
+
+/** 정책에 적힌 폴더들 — 네트워크 공유에 있더라도 믿는 경로 */
+function trustedRoots(policy: GuardPolicy): string[] {
+  return [...policy.allowedDirectories, ...(policy.outputDirectories ?? [])]
 }
 
 /** child 가 parent 자신이거나 그 안에 있는가 (Windows 에서는 대소문자 무시) */
@@ -147,25 +181,121 @@ export function normalizeAllowedDirectories(directories: string[], home: string 
   return result
 }
 
-/** 파일시스템 도구별 경로 인자 이름 */
-const PATH_ARGUMENTS: Record<string, readonly string[]> = {
-  read_file: ['path'],
-  read_text_file: ['path'],
-  read_media_file: ['path'],
-  read_multiple_files: ['paths'],
-  write_file: ['path'],
-  append_file: ['path'],
-  edit_file: ['path'],
-  create_directory: ['path'],
-  list_directory: ['path'],
-  list_directory_with_sizes: ['path'],
-  directory_tree: ['path'],
-  search_files: ['path'],
-  get_file_info: ['path'],
-  delete_file: ['path'],
-  delete_directory: ['path'],
-  move_file: ['source', 'destination'],
-  copy_file: ['source', 'destination']
+/** 읽기 범위를 넓혀도(readEverywhere) 기본으로 읽지 않는 곳. ~ 는 홈 폴더. (config 의 security.readBlockedPaths 기본값) */
+export const DEFAULT_READ_BLOCKED: readonly string[] = [
+  '~/.ssh',
+  '~/.gnupg',
+  '~/.aws',
+  '~/.azure',
+  '~/.kube',
+  '~/.docker',
+  '~/.config/gcloud',
+  '~/.npmrc',
+  '~/.netrc',
+  '~/.git-credentials',
+  // Windows: 자격 증명 · 암호화 키 보관소
+  '~/AppData/Roaming/Microsoft/Credentials',
+  '~/AppData/Local/Microsoft/Credentials',
+  '~/AppData/Roaming/Microsoft/Protect',
+  '~/AppData/Roaming/Microsoft/Crypto',
+  '~/AppData/Local/Microsoft/Vault',
+  // 브라우저 프로필 (저장된 비밀번호 · 로그인 쿠키)
+  '~/AppData/Local/Google/Chrome/User Data',
+  '~/AppData/Local/Microsoft/Edge/User Data',
+  '~/AppData/Local/BraveSoftware',
+  '~/AppData/Local/Naver/Naver Whale/User Data',
+  '~/AppData/Roaming/Mozilla/Firefox/Profiles',
+  '~/Library/Keychains',
+  '~/Library/Application Support/Google/Chrome',
+  '~/.mozilla',
+  '~/.config/google-chrome',
+  // 유닉스의 장치 · 커널 가상 파일
+  '/proc',
+  '/sys',
+  '/dev'
+]
+
+/** 읽기 차단 목록을 가드가 비교에 쓰는 형태(절대·실경로)로 바꾼다. 풀 수 없는 항목은 건너뛴다. */
+export function normalizeReadBlocked(paths: readonly string[], home: string = os.homedir()): string[] {
+  const result: string[] = []
+  for (const raw of paths) {
+    if (typeof raw !== 'string' || raw.trim() === '') continue
+    // 다른 운영체제용 항목(예: Windows 에서 /proc)은 엉뚱한 곳을 가리키게 되므로 뺀다
+    if (process.platform === 'win32' && raw.startsWith('/')) continue
+    try {
+      result.push(realpathOfExistingPrefix(path.resolve(home, expandHome(raw.trim(), home))))
+    } catch {
+      // 확인할 수 없는 경로
+    }
+  }
+  return result
+}
+
+/** 새 파일을 만들 수 있는 폴더 */
+export function outputDirectoriesOf(policy: GuardPolicy): string[] {
+  return policy.outputDirectories && policy.outputDirectories.length > 0 ? policy.outputDirectories : policy.allowedDirectories
+}
+
+/**
+ * 이 PC 의 디스크에 있는 경로인가.
+ * Windows 의 UNC(\\서버\공유)·장치 경로는 PC 밖의 서버에 접속하게 되므로(로컬 전용 원칙, 자격 증명 노출) 로컬로 보지 않는다.
+ * 네트워크 드라이브(Z: 등)도 실경로가 UNC 로 풀리므로 여기서 걸러진다.
+ */
+function isLocalDiskPath(resolved: string): boolean {
+  return process.platform !== 'win32' || /^[a-zA-Z]:\\/.test(resolved)
+}
+
+/**
+ * 정규화된 경로가 그 용도(role)로 허용되는지 본다. 허용되면 null, 아니면 이유.
+ * shown 은 이유에 적을 경로 표기(모델이 준 원래 값).
+ */
+export function checkPathScope(resolved: string, role: PathRole, policy: GuardPolicy, shown: string = resolved): string | null {
+  const manage = policy.allowedDirectories
+  const create = outputDirectoriesOf(policy)
+  const outside = `허용된 폴더 밖의 경로입니다: ${shown}`
+
+  if (role === 'read') {
+    if (isPathAllowed(resolved, manage) || isPathAllowed(resolved, create)) return null
+    if (!policy.readEverywhere) return outside
+    if (!isLocalDiskPath(resolved)) return `이 PC 밖(네트워크·장치)의 경로는 읽을 수 없습니다: ${shown}`
+    if ((policy.readBlocked ?? []).some((blocked) => isInside(resolved, blocked))) {
+      return `비밀번호나 인증 정보가 보관된 곳이라 읽지 않습니다: ${shown}`
+    }
+    return null
+  }
+
+  if (role === 'manage') {
+    if (isPathAllowed(resolved, manage)) return null
+    if (!policy.readEverywhere) return outside
+    return `읽기만 할 수 있는 위치입니다: ${shown} (파일을 옮기거나 지울 수 있는 폴더: ${manage.join(', ')})`
+  }
+
+  if (isPathAllowed(resolved, create)) return null
+  if (!policy.readEverywhere && !isPathAllowed(resolved, manage)) return outside
+  return `새 파일은 ${create.join(', ')} 안에만 만들 수 있습니다 (요청한 경로: ${shown})`
+}
+
+/** 파일시스템 도구별 경로 인자와 그 용도 */
+const PATH_ARGUMENTS: Record<string, Readonly<Record<string, PathRole>>> = {
+  read_file: { path: 'read' },
+  read_text_file: { path: 'read' },
+  read_media_file: { path: 'read' },
+  read_multiple_files: { paths: 'read' },
+  list_directory: { path: 'read' },
+  list_directory_with_sizes: { path: 'read' },
+  directory_tree: { path: 'read' },
+  search_files: { path: 'read' },
+  get_file_info: { path: 'read' },
+  write_file: { path: 'create' },
+  append_file: { path: 'create' },
+  edit_file: { path: 'create' },
+  // 읽을 수 있는 어느 파일이든, 새 파일을 만들 수 있는 폴더로 복사해 올 수 있다
+  copy_file: { source: 'read', destination: 'create' },
+  create_directory: { path: 'manage' },
+  delete_file: { path: 'manage' },
+  delete_directory: { path: 'manage' },
+  // 옮기면 원래 자리에서 사라지므로 양쪽 모두 정리할 수 있는 폴더여야 한다
+  move_file: { source: 'manage', destination: 'manage' }
 }
 
 /** 알려지지 않은 도구라도 이름에 이런 단어가 든 인자는 경로일 수 있다고 보고 검사한다. (filePath, output_dir …) */
@@ -191,35 +321,38 @@ function looksLikePath(value: string): boolean {
 function checkPathArguments(
   call: ToolCall,
   policy: GuardPolicy,
-  home: string
+  home: string,
+  traits?: ToolTraits
 ): { ok: true; args: Record<string, unknown> } | { ok: false; reason: string } {
   const baseDir = policy.allowedDirectories[0]
-  const known = PATH_ARGUMENTS[call.name] ?? []
+  const known = PATH_ARGUMENTS[call.name] ?? {}
+  // 모르는 도구의 경로 인자: 읽기 전용 도구면 읽기 범위, 아니면 가장 좁은 범위(새로 만들기)로 본다
+  const fallback: PathRole = traits?.readOnly ? 'read' : 'create'
   const args: Record<string, unknown> = { ...call.args }
 
-  const check = (value: unknown): string => {
-    const resolved = resolveSafePath(value, baseDir, home)
-    if (!isPathAllowed(resolved, policy.allowedDirectories)) {
-      throw new GuardError(`허용된 폴더 밖의 경로입니다: ${String(value)}`)
-    }
+  const check = (value: unknown, role: PathRole): string => {
+    const resolved = resolveSafePath(value, baseDir, home, trustedRoots(policy))
+    const refusal = checkPathScope(resolved, role, policy, String(value))
+    if (refusal !== null) throw new GuardError(refusal)
     return resolved
   }
 
   try {
     for (const [key, value] of Object.entries(call.args)) {
-      const strict = known.includes(key)
+      const strict = Object.hasOwn(known, key)
       const generic = !strict && isPathLikeKey(key)
       if (!strict && !generic) continue
       if (value === undefined || value === null) continue
+      const role = strict ? known[key] : fallback
 
       if (Array.isArray(value)) {
         args[key] = value.map((item) =>
-          strict || (typeof item === 'string' && looksLikePath(item)) ? check(item) : item
+          strict || (typeof item === 'string' && looksLikePath(item)) ? check(item, role) : item
         )
       } else if (strict) {
-        args[key] = check(value)
+        args[key] = check(value, role)
       } else if (typeof value === 'string' && looksLikePath(value)) {
-        args[key] = check(value)
+        args[key] = check(value, role)
       }
     }
   } catch (error) {
@@ -359,7 +492,7 @@ export function findEscapingPaths(command: string, cwd: string, allowedDirectori
     const value = text.includes('=') && !shellPathCandidate(text) ? text.slice(text.indexOf('=') + 1) : text
     if (!shellPathCandidate(value)) return
     try {
-      const resolved = resolveSafePath(value.replace(/[*?]+.*$/, ''), cwd, home)
+      const resolved = resolveSafePath(value.replace(/[*?]+.*$/, ''), cwd, home, allowedDirectories)
       if (!isPathAllowed(resolved, allowedDirectories)) escaping.push(text)
     } catch {
       escaping.push(text)
@@ -386,20 +519,22 @@ function evaluateShell(call: ToolCall, policy: GuardPolicy, home: string): Guard
     return { action: 'block', reason: '실행할 명령(command)이 비어 있습니다' }
   }
 
+  // 셸 명령은 무엇이든 만들고 고칠 수 있으므로, 새 파일을 만들 수 있는 폴더 안에서만 실행한다.
+  const scope = outputDirectoriesOf(policy)
   let cwd: string
   try {
-    cwd = resolveSafePath(call.args.cwd ?? policy.allowedDirectories[0], policy.allowedDirectories[0], home)
+    cwd = resolveSafePath(call.args.cwd ?? scope[0], scope[0], home, scope)
   } catch (error) {
     return { action: 'block', reason: error instanceof GuardError ? error.message : '작업 폴더를 확인할 수 없습니다' }
   }
-  if (!isPathAllowed(cwd, policy.allowedDirectories)) {
+  if (!isPathAllowed(cwd, scope)) {
     return { action: 'block', reason: `허용된 폴더 밖에서는 명령을 실행할 수 없습니다: ${String(call.args.cwd)}` }
   }
 
   const blocked = findBlockedCommand(command, policy.blockedCommands)
   if (blocked !== null) return { action: 'block', reason: `차단된 명령어가 들어 있습니다: ${blocked}` }
 
-  const escaping = findEscapingPaths(command, cwd, policy.allowedDirectories, home)
+  const escaping = findEscapingPaths(command, cwd, scope, home)
   if (escaping.length > 0) {
     return { action: 'block', reason: `허용된 폴더 밖을 가리키는 경로가 들어 있습니다: ${escaping.join(', ')}` }
   }
@@ -473,7 +608,7 @@ function organizePatternToRegExp(pattern: string): RegExp {
 function evaluateOrganize(call: ToolCall, policy: GuardPolicy, home: string): GuardDecision {
   try {
     const pathInput = call.args.path ?? call.args.directory ?? call.args.source
-    const dir = resolveSafePath(pathInput, policy.allowedDirectories[0], home)
+    const dir = resolveSafePath(pathInput, policy.allowedDirectories[0], home, trustedRoots(policy))
     if (!isPathAllowed(dir, policy.allowedDirectories)) throw new GuardError(`허용된 폴더 밖의 경로입니다: ${String(pathInput)}`)
 
     let rawRules: unknown = call.args.rules
@@ -493,7 +628,7 @@ function evaluateOrganize(call: ToolCall, policy: GuardPolicy, home: string): Gu
       const rule = (item !== null && typeof item === 'object' ? item : {}) as Record<string, unknown>
       const folderInput = rule.folder ?? rule.destination ?? rule.to
       // 폴더 이름만 주면 정리할 폴더 바로 아래에 만든다
-      const folder = resolveSafePath(folderInput, dir, home)
+      const folder = resolveSafePath(folderInput, dir, home, trustedRoots(policy))
       if (!isPathAllowed(folder, policy.allowedDirectories)) {
         throw new GuardError(`허용된 폴더 밖으로는 옮길 수 없습니다: ${String(folderInput)}`)
       }
@@ -547,7 +682,7 @@ export function evaluateToolCall(call: ToolCall, policy: GuardPolicy, traits?: T
   if (call.name === 'run_shell') return evaluateShell(call, policy, home)
   if (call.name === 'organize_files') return evaluateOrganize(call, policy, home)
 
-  const checked = checkPathArguments(call, policy, home)
+  const checked = checkPathArguments(call, policy, home, traits)
   if (!checked.ok) return { action: 'block', reason: checked.reason }
 
   const needsApproval =
@@ -594,6 +729,16 @@ export class Guard {
 
   get pendingApprovals(): number {
     return this.pending.size
+  }
+
+  /** 이 경로를 읽어도 되는가. (폴더를 훑는 도구가 하위 항목마다 확인하는 데 쓴다) */
+  canRead(target: string): boolean {
+    try {
+      const resolved = resolveSafePath(target, this.policy.allowedDirectories[0], this.home, trustedRoots(this.policy))
+      return checkPathScope(resolved, 'read', this.policy) === null
+    } catch {
+      return false
+    }
   }
 
   evaluate(call: ToolCall, traits?: ToolTraits): GuardDecision {

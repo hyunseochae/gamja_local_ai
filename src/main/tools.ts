@@ -8,7 +8,9 @@ import { spawn } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
 import { folderName } from '@shared/toolLabels'
+import { DAY_MS, formatDate, formatSize, formatWhen, startOfDay } from './fileFormat'
 import { isInside, type Guard, type GuardTicket, type OrganizePlan, type ToolTraits } from './guard'
+import { copyFile, fileInfo, readTextFile, searchFiles } from './readTools'
 import type { McpManager, ToolResult } from './mcpManager'
 
 export type { ToolResult }
@@ -35,7 +37,12 @@ interface BuiltinTool extends ToolDefinition {
 
 export interface BuiltinDependencies {
   platform: NodeJS.Platform
+  /** 파일을 옮기고 지울 수 있는 폴더 */
   allowedDirectories: readonly string[]
+  /** 새 파일을 만들 수 있는 폴더. 없으면 allowedDirectories 와 같다 */
+  outputDirectories?: readonly string[]
+  /** 그 경로를 읽어도 되는가 (가드에게 묻는다). 없으면 모두 읽을 수 있다고 본다 — 가드가 이미 검증한 경로만 들어오므로 */
+  canRead?: (target: string) => boolean
   /** 휴지통으로 보내기 (Electron shell.trashItem) */
   trash: (target: string) => Promise<void>
   /** 현재 시각 (테스트에서 바꿔 끼운다) */
@@ -95,31 +102,6 @@ export function slimSchema(schema: unknown): unknown {
 /** 한 번에 보여 주는 항목 수. 폴더가 아무리 커도 모델이 읽고 답하는 양이 일정하도록 묶어 둔다. */
 export const LIST_LIMIT = 40
 const LIST_SKIPPED = new Set(['desktop.ini', 'thumbs.db'])
-const DAY_MS = 24 * 60 * 60 * 1000
-
-const pad = (value: number): string => String(value).padStart(2, '0')
-const startOfDay = (date: Date): Date => new Date(date.getFullYear(), date.getMonth(), date.getDate())
-const formatDate = (date: Date): string => `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`
-
-function formatSize(bytes: number): string {
-  if (bytes < 1024) return `${bytes}B`
-  const units = ['KB', 'MB', 'GB', 'TB']
-  let value = bytes / 1024
-  let unit = 0
-  while (value >= 1024 && unit < units.length - 1) {
-    value /= 1024
-    unit++
-  }
-  return `${value >= 100 ? Math.round(value) : value.toFixed(1)}${units[unit]}`
-}
-
-function formatWhen(when: Date, now: Date): string {
-  const today = startOfDay(now).getTime()
-  const time = `${pad(when.getHours())}:${pad(when.getMinutes())}`
-  if (when.getTime() >= today) return `오늘 ${time}`
-  if (when.getTime() >= today - DAY_MS) return `어제 ${time}`
-  return formatDate(when)
-}
 
 /**
  * 폴더 바로 아래 항목을 최신순으로 보여 준다. (MCP 서버의 list_directory 를 대신한다)
@@ -336,7 +318,77 @@ export function runShell(command: string, cwd: string, platform: NodeJS.Platform
 export function createBuiltinTools(deps: BuiltinDependencies): BuiltinTool[] {
   const shellName = deps.platform === 'win32' ? 'Windows PowerShell' : 'sh'
   const now = deps.now ?? ((): Date => new Date())
+  const canRead = deps.canRead ?? ((): boolean => true)
+  const outputDirectories = deps.outputDirectories && deps.outputDirectories.length > 0 ? deps.outputDirectories : deps.allowedDirectories
   return [
+    {
+      name: 'read_text_file',
+      source: 'builtin',
+      traits: { readOnly: true, destructive: false },
+      description:
+        '글로 된 파일(txt·md·csv·json·코드 등)의 내용을 읽는다. head·tail 로 앞·뒤 N줄만 읽을 수 있다. PDF·한글·워드·사진의 내용은 읽지 못한다.',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: '읽을 파일의 절대 경로' },
+          head: { type: 'integer', description: '앞에서부터 읽을 줄 수' },
+          tail: { type: 'integer', description: '뒤에서부터 읽을 줄 수' }
+        },
+        required: ['path']
+      },
+      run(args) {
+        return readTextFile(String(args.path ?? ''), { head: args.head, tail: args.tail })
+      }
+    },
+    {
+      name: 'search_files',
+      source: 'builtin',
+      traits: { readOnly: true, destructive: false },
+      description: '폴더와 그 하위 폴더 전체에서 이름으로 파일·폴더를 찾는다(내용 검색 아님). 어디 있는지 모르는 파일을 찾을 때 쓴다.',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: '찾기 시작할 폴더의 절대 경로' },
+          pattern: { type: 'string', description: '이름 패턴. 예: "*.pdf", "보고서*", "회의"(이름에 그 글자가 든 것)' }
+        },
+        required: ['path', 'pattern']
+      },
+      run(args) {
+        return searchFiles(String(args.path ?? ''), String(args.pattern ?? '*'), { canRead, now: now() })
+      }
+    },
+    {
+      name: 'get_file_info',
+      source: 'builtin',
+      traits: { readOnly: true, destructive: false },
+      description: '파일·폴더의 크기와 만든·수정한 날짜를 본다.',
+      parameters: {
+        type: 'object',
+        properties: { path: { type: 'string', description: '파일·폴더의 절대 경로' } },
+        required: ['path']
+      },
+      run(args) {
+        return fileInfo(String(args.path ?? ''))
+      }
+    },
+    {
+      name: 'copy_file',
+      source: 'builtin',
+      traits: { readOnly: false, destructive: false },
+      description:
+        '파일 하나를 복사해 온다. source 는 어느 폴더의 파일이든 되고, destination 은 새 파일을 만들 수 있는 폴더 안이어야 한다. 같은 이름이 있으면 덮어쓰지 않는다.',
+      parameters: {
+        type: 'object',
+        properties: {
+          source: { type: 'string', description: '복사할 파일의 절대 경로' },
+          destination: { type: 'string', description: '복사본을 둘 경로(새 이름까지) 또는 폴더' }
+        },
+        required: ['source', 'destination']
+      },
+      run(args) {
+        return copyFile(String(args.source ?? ''), String(args.destination ?? ''))
+      }
+    },
     {
       name: 'list_directory',
       source: 'builtin',
@@ -404,7 +456,7 @@ export function createBuiltinTools(deps: BuiltinDependencies): BuiltinTool[] {
       async run(args) {
         const target = String(args.path ?? '')
         if (target === '') return { text: 'path 가 필요합니다.', isError: true }
-        if (deps.allowedDirectories.some((dir) => isInside(dir, target))) {
+        if ([...deps.allowedDirectories, ...outputDirectories].some((dir) => isInside(dir, target))) {
           return { text: '허용 폴더 자체(또는 그 상위 폴더)는 휴지통으로 보낼 수 없습니다.', isError: true }
         }
         try {
@@ -420,19 +472,19 @@ export function createBuiltinTools(deps: BuiltinDependencies): BuiltinTool[] {
       source: 'builtin',
       traits: { readOnly: false, destructive: true },
       description:
-        `허용된 폴더 안에서 셸 명령(${shellName} 문법)을 실행하고 출력을 돌려준다. ` +
+        `새 파일을 만들 수 있는 폴더 안에서 셸 명령(${shellName} 문법)을 실행하고 출력을 돌려준다. ` +
         '파일을 읽고 쓰고 옮기는 일은 전용 파일 도구를 먼저 쓰고, 그것으로 안 되는 일에만 사용한다. ' +
-        '허용된 폴더 밖의 경로는 쓸 수 없다. 사용자가 승인해야 실행된다.',
+        '그 폴더 밖의 경로는 쓸 수 없다. 사용자가 승인해야 실행된다.',
       parameters: {
         type: 'object',
         properties: {
           command: { type: 'string', description: '실행할 명령' },
-          cwd: { type: 'string', description: '작업 폴더(허용된 폴더 안의 절대 경로). 생략하면 첫 번째 허용 폴더' }
+          cwd: { type: 'string', description: '작업 폴더의 절대 경로. 생략하면 새 파일을 만들 수 있는 첫 번째 폴더' }
         },
         required: ['command']
       },
       run(args, signal) {
-        return runShell(String(args.command ?? ''), String(args.cwd ?? deps.allowedDirectories[0]), deps.platform, signal)
+        return runShell(String(args.command ?? ''), String(args.cwd ?? outputDirectories[0]), deps.platform, signal)
       }
     }
   ]

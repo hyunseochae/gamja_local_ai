@@ -1,0 +1,141 @@
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { copyFile, fileInfo, nameMatcher, READ_LIMIT_BYTES, readTextFile, searchFiles } from '../src/main/readTools'
+
+let dir: string
+const now = new Date()
+const file = (name: string, content: string | Buffer = 'x'): string => {
+  const target = path.join(dir, name)
+  fs.mkdirSync(path.dirname(target), { recursive: true })
+  fs.writeFileSync(target, content)
+  return target
+}
+
+beforeEach(() => {
+  dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'potatodesk-read-')))
+})
+afterEach(() => {
+  fs.rmSync(dir, { recursive: true, force: true })
+})
+
+describe('파일 읽기 (read_text_file)', () => {
+  it('UTF-8 · BOM · UTF-16 · EUC-KR 로 저장된 한글을 모두 읽는다', async () => {
+    const eucKr = Buffer.from([0xb0, 0xa8, 0xc0, 0xda]) // "감자"
+    const cases: [string, Buffer][] = [
+      ['utf8.txt', Buffer.from('감자', 'utf8')],
+      ['bom.txt', Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from('감자', 'utf8')])],
+      ['utf16.txt', Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from('감자', 'utf16le')])],
+      ['euckr.txt', eucKr]
+    ]
+    for (const [name, content] of cases) {
+      const result = await readTextFile(file(name, content))
+      expect(result.isError, name).toBe(false)
+      expect(result.text.endsWith('\n\n감자'), name).toBe(true)
+    }
+  })
+
+  it('앞·뒤 N줄만 읽을 수 있다', async () => {
+    const target = file('lines.txt', Array.from({ length: 50 }, (_, i) => `line ${i + 1}`).join('\n'))
+    const head = await readTextFile(target, { head: 2 })
+    expect(head.text).toContain('앞 2줄')
+    expect(head.text.endsWith('line 1\nline 2')).toBe(true)
+    const tail = await readTextFile(target, { tail: '3' })
+    expect(tail.text.endsWith('line 48\nline 49\nline 50')).toBe(true)
+  })
+
+  it('큰 파일은 정해진 크기까지만 읽고 그렇게 알린다', async () => {
+    const line = '가나다라마바사아자차카타파하 0123456789\n'
+    const target = file('big.txt', line.repeat(Math.ceil((READ_LIMIT_BYTES * 2) / Buffer.byteLength(line))))
+    const result = await readTextFile(target)
+    expect(result.isError).toBe(false)
+    expect(result.text.split('\n')[0]).toContain('앞부분 256KB만 읽었습니다')
+    expect(Buffer.byteLength(result.text)).toBeLessThan(READ_LIMIT_BYTES + 500)
+    // 뒤에서부터 읽으면 글자 중간에서 시작해도 깨지지 않는다
+    const tail = await readTextFile(target, { tail: 1 })
+    expect(tail.isError).toBe(false)
+    expect(tail.text).not.toContain('\ufffd')
+  })
+
+  it('글이 아닌 파일·폴더·없는 파일은 내용 대신 이유를 돌려준다', async () => {
+    const binary = await readTextFile(file('photo.jpg', Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 16, 0x4a, 0x46, 0, 1])))
+    expect(binary.isError).toBe(true)
+    expect(binary.text).toContain('글로 된 파일이 아니라서')
+    expect((await readTextFile(dir)).text).toContain('list_directory')
+    expect((await readTextFile(path.join(dir, 'nope.txt'))).isError).toBe(true)
+    expect((await readTextFile(file('empty.txt', ''))).text).toContain('(빈 파일)')
+  })
+})
+
+describe('이름으로 찾기 (search_files)', () => {
+  it('패턴 표기를 너그럽게 받는다', () => {
+    expect(nameMatcher('*.pdf')('보고서.PDF')).toBe(true)
+    expect(nameMatcher('**/*.pdf')('a.pdf')).toBe(true)
+    expect(nameMatcher('.pdf')('a.pdf')).toBe(true)
+    expect(nameMatcher('회의')('3월 회의록.docx')).toBe(true)
+    expect(nameMatcher('보고서*')('분기 보고서.pdf')).toBe(false)
+    expect(nameMatcher('a.b')('axb')).toBe(false)
+  })
+
+  it('하위 폴더까지 찾되, 무거운 폴더·숨김 폴더·읽으면 안 되는 곳은 들어가지 않는다', async () => {
+    file('top.pdf')
+    file('docs/deep/report.pdf')
+    file('docs/memo.txt')
+    file('node_modules/pkg/readme.pdf')
+    file('.git/objects/x.pdf')
+    file('secret/key.pdf')
+    const secret = path.join(dir, 'secret')
+    const result = await searchFiles(dir, '*.pdf', { now, canRead: (target) => !target.startsWith(secret) })
+    expect(result.isError).toBe(false)
+    expect(result.text).toContain('2개 찾음')
+    expect(result.text).toContain(path.join(dir, 'top.pdf'))
+    expect(result.text).toContain(path.join(dir, 'docs', 'deep', 'report.pdf'))
+    expect(result.text).not.toContain('readme.pdf')
+    expect(result.text).not.toContain('x.pdf')
+    expect(result.text).not.toContain('key.pdf')
+  })
+
+  it('폴더 이름도 찾고, 많으면 정해진 개수만 보여 준다', async () => {
+    for (let i = 0; i < 12; i++) file(`프로젝트 ${i}/note.txt`)
+    const result = await searchFiles(dir, '프로젝트', { now, canRead: () => true, limit: 5 })
+    expect(result.text).toContain('12개 찾음')
+    expect(result.text.match(/\[DIR\]/g)).toHaveLength(5)
+    expect(result.text).toContain('더 오래된 7개는 생략')
+  })
+
+  it('없으면 없다고, 폴더가 아니면 오류로 알린다', async () => {
+    expect((await searchFiles(dir, '*.hwp', { now, canRead: () => true })).text).toContain('맞는 파일이 없습니다')
+    expect((await searchFiles(file('a.txt'), '*', { now, canRead: () => true })).isError).toBe(true)
+  })
+})
+
+describe('정보 보기 · 복사', () => {
+  it('크기와 날짜를 알려 준다', async () => {
+    const info = await fileInfo(file('a.txt', 'hello'))
+    expect(info.text).toContain('종류: 파일')
+    expect(info.text).toContain('크기: 5B')
+    expect((await fileInfo(dir)).text).toContain('종류: 폴더')
+    expect((await fileInfo(path.join(dir, 'nope'))).isError).toBe(true)
+  })
+
+  it('새 이름으로, 또는 폴더 안으로 복사하고 원본은 그대로 둔다', async () => {
+    const source = file('from/a.txt', 'hello')
+    const renamed = path.join(dir, 'to', 'b.txt')
+    expect((await copyFile(source, renamed)).isError).toBe(false)
+    expect(fs.readFileSync(renamed, 'utf8')).toBe('hello')
+    expect((await copyFile(source, path.join(dir, 'to'))).isError).toBe(false)
+    expect(fs.readFileSync(path.join(dir, 'to', 'a.txt'), 'utf8')).toBe('hello')
+    expect(fs.existsSync(source)).toBe(true)
+  })
+
+  it('같은 이름이 있으면 덮어쓰지 않고, 폴더는 복사하지 않는다', async () => {
+    const source = file('a.txt', 'new')
+    const existing = file('to/a.txt', 'old')
+    const result = await copyFile(source, existing)
+    expect(result.isError).toBe(true)
+    expect(result.text).toContain('이미 있어서')
+    expect(fs.readFileSync(existing, 'utf8')).toBe('old')
+    expect((await copyFile(path.join(dir, 'to'), path.join(dir, 'to2'))).isError).toBe(true)
+  })
+})

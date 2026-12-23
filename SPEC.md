@@ -179,6 +179,20 @@ mcpServers:
   * `guard.authorize()` 가 검증·승인을 통과한 호출에만 1회용 티켓을 발급하고, `tools.execute()` 는 티켓에 담긴(검증된) 인자 그대로만 실행한다. 승인한 내용과 실행되는 내용이 달라질 수 없다.
 * **MCP 서버 실행**
   * `@modelcontextprotocol/server-filesystem` 을 의존성으로 설치해 두었으므로 `npx -y …` 가 로컬 사본을 쓴다 (인터넷 없이 동작).
+* **읽기 · 정리 · 새로 만들기 — 세 겹의 권한 (§5·§6 을 바꿈)**
+  * 원래 명세는 `allowedDirectories` 하나로 읽기와 쓰기를 모두 가뒀다. 지금은 도구가 하려는 일에 따라 범위가 다르다. 안쪽일수록 좁다.
+
+    | 범위 | 설정 | 해당 도구 |
+    | --- | --- | --- |
+    | 읽기 | `security.readAccess` — `everywhere`(PC 의 디스크 전체) 또는 `allowed`(`allowedDirectories` 안, 스키마 기본값) | `list_directory` · `read_text_file` · `search_files` · `get_file_info`, `copy_file` 의 원본 |
+    | 정리 | `security.allowedDirectories` | `move_file`(양쪽 모두) · `create_directory` · `delete_file` · `organize_files` |
+    | 새로 만들기 | `security.outputDirectories` (생략하면 `allowedDirectories` 와 같음. 그 안이어야 한다) | `write_file` · `append_file` · `copy_file` 의 대상 · `run_shell`(작업 폴더와 명령 속 경로) |
+
+  * 이 저장소의 `config.yaml` 은 읽기 = PC 전체, 정리 = 다운로드 · AI_Workspace, 새로 만들기 = AI_Workspace 로 둔다.
+  * `everywhere` 여도 읽지 않는 곳: `security.readBlockedPaths`(기본값은 `~/.ssh`, 클라우드 인증 폴더, Windows 자격 증명 보관소, 브라우저 프로필 등 — `guard.ts` 의 `DEFAULT_READ_BLOCKED`). 링크로 돌아가도 실경로로 판정한다.
+  * 네트워크·장치 경로(`\\서버\공유`, `\\?\…`)는 읽기 범위와 무관하게, 실경로를 확인하기 **전에** 거부한다. 확인만으로도 Windows 가 그 서버에 로그인 정보를 건네며 접속하기 때문이다(로컬 전용 원칙). 허용 폴더 자체가 공유 폴더에 있는 경우만 예외다.
+  * MCP 파일시스템 서버에는 지금도 `allowedDirectories` 만 알려 준다(쓰기에 대한 이중 방어). 그 밖을 읽는 일은 내장 도구(`src/main/readTools.ts`)가 맡는다. `read_text_file` 은 UTF-8 · UTF-16 · EUC-KR 텍스트만 읽고(최대 256KB), PDF·한글·워드 같은 이진 파일은 읽지 못한다고 답한다. `search_files` 는 이름으로만 찾고, `AppData` · `Windows` · `node_modules` 같은 폴더와 읽기 차단 경로에는 내려가지 않으며, 6초 안에 못 끝내면 거기까지의 결과를 돌려준다.
+  * 한 응답에서 읽기 도구와 쓰기 도구를 함께 부르면, 쓰기는 실행하지 않고 "읽은 결과를 본 뒤 다시 호출하라"고 돌려준다(`agent.ts`). 읽기 결과를 보기 전에 만든 쓰기 내용은 지어낸 것이기 때문이다 — 7B 모델이 회의 메모를 읽으면서 동시에, 읽지도 않은 내용으로 요약 파일을 쓰려 했다.
 * **감자 크기와 자리 (§4 에 추가)**
   * `ui.potatoScale`(0.4~1.5, 기본 0.75): 감자 크기 배율. 1 이 SPEC 의 폭 140px 이다. 감자 우클릭 메뉴의 슬라이더나 트레이 메뉴로 바꾼다.
   * `ui.potatoPosition`(`"auto"` 또는 `[x, y]`): 감자가 박힌 자리(감자 가로 가운데 · 흙 선 높이의 화면 좌표). 감자를 누른 채 끌면 옮겨지고 여기에 저장된다. `"auto"` 는 주 모니터 오른쪽 아래.

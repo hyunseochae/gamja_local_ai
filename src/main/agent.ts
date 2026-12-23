@@ -90,6 +90,14 @@ export function isRepeating(content: string): boolean {
 /** 응답이 길이 상한에 걸리거나 같은 말을 되풀이해서 도중에 끊었다 */
 class ResponseCutError extends Error {}
 
+/**
+ * 한 응답 안에서 읽기 도구 뒤에 따라온 쓰기 호출에 돌려주는 말.
+ * 모델이 "읽기"와 "그 내용으로 쓰기"를 한꺼번에 부르면, 쓰기의 내용은 읽기 결과를 보기 전에 지어낸 것이다.
+ * (7B 모델이 회의 메모를 읽으면서 동시에, 읽지도 않은 내용으로 요약 파일을 쓰려 했다)
+ */
+const DEFERRED_MESSAGE =
+  '[보류] 실행하지 않았습니다. 이 호출은 앞의 읽기 결과를 보기 전에 만들어졌습니다. 위의 결과를 확인한 뒤, 거기에 실제로 있는 내용에 맞춰 다시 호출하세요.'
+
 /** 일부 모델은 도구 호출을 본문에 `<tool_call>{...}</tool_call>` 로 적는다. 그것도 호출로 인정한다. */
 function extractInlineToolCalls(content: string): LlmToolCall[] {
   const calls: LlmToolCall[] = []
@@ -210,10 +218,18 @@ export class Agent {
           finished = true
           break
         }
+        // 같은 응답에서 무언가를 읽었다면, 그 뒤의 쓰기 호출은 결과를 본 다음 턴으로 미룬다.
+        let readInThisTurn = false
         for (const call of calls) {
           signal.throwIfAborted()
+          const traits = tools.traitsOf(call.name)
+          if (readInThisTurn && traits && !traits.readOnly) {
+            remember({ role: 'tool', content: DEFERRED_MESSAGE, tool_name: call.name })
+            continue
+          }
           const result = await this.handleToolCall(runId, `${runId}:t${callCount++}`, call, signal)
           remember({ role: 'tool', content: result, tool_name: call.name })
+          if (traits?.readOnly) readInThisTurn = true
         }
       }
 

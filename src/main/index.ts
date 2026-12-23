@@ -143,8 +143,22 @@ function start(): void {
   const { config } = loaded
   if (loaded.error) console.error(`[config] ${loaded.path} 을(를) 읽지 못해 기본값으로 시작합니다:\n${loaded.error}`)
 
+  // 읽기 · 정리 · 새로 만들기의 범위 (SPEC §7)
+  const allowedDirectories = config.security.allowedDirectories
+  const outputDirectories = config.security.outputDirectories ?? allowedDirectories
+  const readEverywhere = config.security.readAccess === 'everywhere'
+  // 사용자가 이름으로 부르는 폴더들의 실제 경로 (OneDrive 로 옮겨진 바탕화면·문서도 올바로 잡힌다)
+  const knownFolders = (['desktop', 'documents', 'downloads', 'pictures', 'music', 'videos'] as const).flatMap((name) => {
+    try {
+      const dir = app.getPath(name)
+      return fs.existsSync(dir) ? [dir] : []
+    } catch {
+      return []
+    }
+  })
+
   // 허용 폴더가 아직 없으면 만들어 둔다. (예: ~/Desktop/AI_Workspace)
-  for (const dir of config.security.allowedDirectories) {
+  for (const dir of new Set([...allowedDirectories, ...outputDirectories])) {
     try {
       fs.mkdirSync(dir, { recursive: true })
     } catch (error) {
@@ -156,14 +170,18 @@ function start(): void {
   const audit = new AuditLog(path.join(logDir, 'audit.log'))
   const guard = new Guard(
     {
-      allowedDirectories: config.security.allowedDirectories,
+      allowedDirectories,
+      outputDirectories,
+      readEverywhere,
+      readBlocked: config.security.readBlockedPaths,
       requireApprovalFor: config.security.requireApprovalFor,
       blockedCommands: config.security.blockedCommands
     },
     home
   )
+  // MCP 서버에는 정리할 수 있는 폴더만 알려 준다. 그 밖을 읽는 일은 내장 도구가 맡는다. (쓰기에 대한 이중 방어)
   const mcp = new McpManager(config.mcpServers, {
-    allowedDirectories: config.security.allowedDirectories,
+    allowedDirectories,
     cwd: appRoot,
     home,
     clientVersion: app.getVersion()
@@ -173,7 +191,9 @@ function start(): void {
     mcp,
     createBuiltinTools({
       platform: process.platform,
-      allowedDirectories: config.security.allowedDirectories,
+      allowedDirectories,
+      outputDirectories,
+      canRead: (target) => guard.canRead(target),
       trash: (target) => shell.trashItem(target)
     })
   )
@@ -198,7 +218,7 @@ function start(): void {
     emit: (event) => send(IPC.agentEvent, event),
     requestApproval: (request) => send(IPC.approvalRequest, request),
     systemPrompt: () =>
-      buildSystemPrompt({ allowedDirectories: config.security.allowedDirectories, platform: process.platform, now: new Date() }),
+      buildSystemPrompt({ allowedDirectories, outputDirectories, readEverywhere, knownFolders, platform: process.platform, now: new Date() }),
     maxToolIterations: config.llm.maxToolIterations,
     // 한국어·영어가 섞인 글은 토큰당 대략 2~3자. 절반은 도구 목록과 응답 몫으로 남긴다.
     historyCharBudget: Math.round(config.llm.numCtx * 1.25),
@@ -301,7 +321,9 @@ function start(): void {
       seasonOverride,
       overlay: placement.state,
       model: config.llm.model,
-      allowedDirectories: config.security.allowedDirectories,
+      allowedDirectories,
+      outputDirectories,
+      readEverywhere,
       configPath: loaded.path,
       configError: loaded.error
     }),

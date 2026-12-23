@@ -26,7 +26,9 @@
 3. **보안 가드 우회 금지:**
    * 모든 MCP 도구 실행은 반드시 `src/main/guard.ts`를 통과해야 한다.
    * `requireApprovalFor`에 등록된 도구는 채팅 UI의 사용자 승인 없이 절대 실행하지 않는다.
-   * 파일 경로는 반드시 `path.resolve()` 및 `fs.realpathSync()`(존재 시)로 정규화 후 `allowedDirectories` 내부인지 검증한다.
+   * 파일 경로는 반드시 `path.resolve()` 및 `fs.realpathSync()`(존재 시)로 정규화 후, 그 도구가 하려는 일에 허용된 범위 안인지 검증한다. 범위는 세 겹이다: 읽기(`readAccess` — `everywhere` 면 PC 전체) ⊃ 정리(`allowedDirectories` — 옮기기·폴더 만들기·휴지통) ⊃ 새로 만들기(`outputDirectories` — 파일 쓰기·복사·셸).
+   * 새 도구를 붙일 때는 경로 인자마다 용도(read / manage / create)를 `guard.ts` 의 `PATH_ARGUMENTS` 에 적는다. 적지 않은 경로 인자는 가장 좁은 범위(새로 만들기)로 검사된다.
+   * 네트워크·장치 경로(`\\서버\공유`, `\\?\…`)는 실경로를 확인하기 전에 거부한다. 확인하는 것만으로 그 서버에 접속하게 되기 때문이다.
 4. **로컬 전용 원칙:**
    * 외부 클라우드 API 키나 원격 텔레메트리를 코드에 추가하지 않는다.
 5. **에셋 폴백(Fallback):**

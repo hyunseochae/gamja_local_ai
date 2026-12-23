@@ -44,7 +44,7 @@
    * **Filesystem MCP:** 허용된 폴더 내 파일 목록 조회, 읽기, 쓰기, 이동, 폴더 생성.
    * **Safe Shell 도구:** 허용된 작업 디렉토리 내에서 제한된 셸 명령 실행.
 4. **채팅 UI 내 안전장치 (Human-in-the-Loop)**
-   * 허용된 디렉토리(`allowedDirectories`) 외부 접근 원천 차단.
+   * 허용된 디렉토리(`allowedDirectories`) 밖에서는 쓰기·이동·삭제 원천 차단. 새 파일은 `outputDirectories`(기본 `AI_Workspace`)에만 만든다. 읽기는 `readAccess` 설정에 따라 PC 전체까지 넓힐 수 있다. (SPEC §7)
    * 위험 도구(쓰기/이동/삭제/셸 실행) 호출 시, 채팅창에 **[실행 내용 미리보기 + 승인 / 거절 버튼]** 카드가 표시되며 승인 전까지 실행 보류.
    * 모든 도구 실행 내역을 로컬 감사 로그(`logs/audit.log`)에 기록.
 

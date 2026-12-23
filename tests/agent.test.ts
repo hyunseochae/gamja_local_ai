@@ -9,7 +9,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import type { AgentEvent, ApprovalRequest } from '../src/shared/types'
 import { Agent, endsWithUnfulfilledIntent, isRepeating } from '../src/main/agent'
 import { AuditLog } from '../src/main/audit'
-import { Guard, normalizeAllowedDirectories } from '../src/main/guard'
+import { Guard, normalizeAllowedDirectories, type GuardPolicy } from '../src/main/guard'
 import type { LlmChunk, LlmClient, LlmMessage } from '../src/main/llm'
 import type { McpManager, McpTool } from '../src/main/mcpManager'
 import { ToolRegistry, createBuiltinTools } from '../src/main/tools'
@@ -59,19 +59,25 @@ interface Harness {
   llm: ReturnType<typeof scriptedLlm>
 }
 
-function harness(turns: LlmChunk[][], onApproval?: (request: ApprovalRequest, guard: Guard) => void, maxToolIterations = 5): Harness {
+function harness(
+  turns: LlmChunk[][],
+  onApproval?: (request: ApprovalRequest, guard: Guard) => void,
+  maxToolIterations = 5,
+  scopes: Partial<GuardPolicy> = {}
+): Harness {
   const guard = new Guard(
     {
       allowedDirectories: normalizeAllowedDirectories([allowed], root),
-      requireApprovalFor: ['write_file', 'move_file', 'delete_file', 'run_shell'],
-      blockedCommands: ['rm -rf']
+      requireApprovalFor: ['write_file', 'copy_file', 'move_file', 'delete_file', 'run_shell'],
+      blockedCommands: ['rm -rf'],
+      ...scopes
     },
     root
   )
   const executed: Harness['executed'] = []
   const trashed: string[] = []
   const mcpTools: McpTool[] = [
-    { server: 'fake', name: 'get_file_info', description: '', inputSchema: {}, traits: { readOnly: true, destructive: false } },
+    { server: 'fake', name: 'directory_tree', description: '', inputSchema: {}, traits: { readOnly: true, destructive: false } },
     { server: 'fake', name: 'write_file', description: '', inputSchema: {}, traits: { readOnly: false, destructive: true } }
   ]
   const mcp = {
@@ -81,14 +87,20 @@ function harness(turns: LlmChunk[][], onApproval?: (request: ApprovalRequest, gu
     callTool: async (name: string, args: Record<string, unknown>) => {
       executed.push({ name, args })
       if (name === 'write_file') fs.writeFileSync(String(args.path), String(args.content))
-      return { text: name === 'get_file_info' ? 'size: 3' : 'ok', isError: false }
+      return { text: name === 'directory_tree' ? 'size: 3' : 'ok', isError: false }
     }
   } as unknown as McpManager
 
   const tools = new ToolRegistry(
     guard,
     mcp,
-    createBuiltinTools({ platform: process.platform, allowedDirectories: [allowed], trash: async (target) => void trashed.push(target) })
+    createBuiltinTools({
+      platform: process.platform,
+      allowedDirectories: [allowed],
+      outputDirectories: scopes.outputDirectories,
+      canRead: (target) => guard.canRead(target),
+      trash: async (target) => void trashed.push(target)
+    })
   )
   const auditPath = path.join(root, 'logs', 'audit.log')
   const events: AgentEvent[] = []
@@ -174,14 +186,14 @@ describe('에이전트 HITL 플로우', () => {
   })
 
   it('읽기 전용 도구는 승인 없이 실행되고 감사 로그에 남는다', async () => {
-    const h = harness([[call('get_file_info', { path: '.' })], [{ content: '3바이트예요.' }]])
+    const h = harness([[call('directory_tree', { path: '.' })], [{ content: '3바이트예요.' }]])
     await h.agent.run('얼마나 커?')
 
     expect(h.approvals).toEqual([])
-    expect(h.executed).toEqual([{ name: 'get_file_info', args: { path: allowed } }])
-    expect(h.auditLines()).toMatchObject([{ tool: 'get_file_info', decision: 'auto', outcome: 'ok' }])
+    expect(h.executed).toEqual([{ name: 'directory_tree', args: { path: allowed } }])
+    expect(h.auditLines()).toMatchObject([{ tool: 'directory_tree', decision: 'auto', outcome: 'ok' }])
     const statuses = h.events.filter((event) => event.type === 'status').map((event) => (event as { text: string }).text)
-    expect(statuses).toContain('allowed 정보 확인하는 중...')
+    expect(statuses).toContain('allowed 폴더 구조 살펴보는 중...')
   })
 
   it('폴더 살펴보기는 내장 도구가 맡아, 날짜와 함께 최신순으로 돌려준다', async () => {
@@ -283,7 +295,7 @@ describe('에이전트 HITL 플로우', () => {
   })
 
   it('도구 호출이 끝없이 이어지면 한도에서 멈춘다', async () => {
-    const h = harness([[call('get_file_info', { path: '.' })]], undefined, 3)
+    const h = harness([[call('directory_tree', { path: '.' })]], undefined, 3)
     await h.agent.run('계속 봐줘')
     expect(h.executed).toHaveLength(3)
     expect(h.events.at(-1)).toMatchObject({ type: 'run-end', reason: 'max-iterations' })
@@ -295,6 +307,126 @@ describe('에이전트 HITL 플로우', () => {
     const tokens = h.events.filter((event) => event.type === 'token').map((event) => (event as { text: string }).text)
     expect(tokens).toEqual(['안녕', '하세요'])
     expect(h.events.filter((event) => event.type === 'assistant-start')).toHaveLength(1)
+  })
+})
+
+describe('읽기는 어디서든, 새 파일은 작업 폴더에만', () => {
+  let workspace: string
+  const scopes = (): Partial<GuardPolicy> => ({ outputDirectories: [workspace], readEverywhere: true, readBlocked: [] })
+
+  beforeEach(() => {
+    workspace = path.join(allowed, 'workspace')
+    fs.mkdirSync(workspace)
+    fs.writeFileSync(path.join(outside, 'notes.txt'), '장보기\n운동\n')
+  })
+
+  it('허용 폴더 밖의 파일을 승인 없이 읽고, 그 내용으로 작업 폴더에 새 파일을 만든다', async () => {
+    const summary = path.join(workspace, 'summary.txt')
+    const h = harness(
+      [
+        [call('read_text_file', { path: path.join(outside, 'notes.txt') })],
+        [call('write_file', { path: summary, content: '할 일 2개' })],
+        [{ content: '요약을 저장했어요.' }]
+      ],
+      (request, guard) => guard.respond(request.requestId, true),
+      5,
+      scopes()
+    )
+    await h.agent.run('밖에 있는 notes.txt 를 읽고 요약을 저장해줘')
+
+    // 읽기는 승인 없이, 내장 도구로 (MCP 서버는 허용 폴더 밖을 열어 주지 않는다)
+    const read = h.llm.seen[1].find((message) => message.role === 'tool')?.content ?? ''
+    expect(read).toContain('장보기')
+    expect(h.approvals.map((request) => request.tool)).toEqual(['write_file'])
+    expect(h.executed).toEqual([{ name: 'write_file', args: { path: summary, content: '할 일 2개' } }])
+    expect(fs.readFileSync(summary, 'utf8')).toBe('할 일 2개')
+    expect(h.auditLines()).toMatchObject([
+      { tool: 'read_text_file', decision: 'auto', outcome: 'ok' },
+      { tool: 'write_file', decision: 'approved', outcome: 'ok' }
+    ])
+  })
+
+  it('읽기와 쓰기를 한꺼번에 부르면, 쓰기는 읽은 결과를 본 다음으로 미룬다', async () => {
+    const summary = path.join(workspace, 'summary.txt')
+    const h = harness(
+      [
+        // 읽기도 전에 지어낸 내용으로 쓰려는 호출이 같은 응답에 함께 온다
+        [
+          { toolCalls: [{ name: 'read_text_file', arguments: { path: path.join(outside, 'notes.txt') } }] },
+          { toolCalls: [{ name: 'write_file', arguments: { path: summary, content: '지어낸 요약' } }] }
+        ],
+        [call('write_file', { path: summary, content: '장보기, 운동' })],
+        [{ content: '저장했어요.' }]
+      ],
+      (request, guard) => guard.respond(request.requestId, true),
+      5,
+      scopes()
+    )
+    await h.agent.run('notes.txt 요약해서 저장해줘')
+
+    // 지어낸 내용은 승인 카드로도 가지 않았고, 쓰이지도 않았다
+    expect(h.approvals).toHaveLength(1)
+    expect(h.executed).toEqual([{ name: 'write_file', args: { path: summary, content: '장보기, 운동' } }])
+    expect(fs.readFileSync(summary, 'utf8')).toBe('장보기, 운동')
+    const second = h.llm.seen[1].filter((message) => message.role === 'tool').map((message) => message.content)
+    expect(second[0]).toContain('장보기')
+    expect(second[1]).toContain('[보류]')
+    expect(h.auditLines().map((line) => line.tool)).toEqual(['read_text_file', 'write_file'])
+  })
+
+  it('읽기 없이 쓰기만 여러 개면 미루지 않고 차례로 실행한다', async () => {
+    const h = harness(
+      [
+        [
+          { toolCalls: [{ name: 'write_file', arguments: { path: path.join(workspace, 'a.txt'), content: 'a' } }] },
+          { toolCalls: [{ name: 'write_file', arguments: { path: path.join(workspace, 'b.txt'), content: 'b' } }] }
+        ],
+        [{ content: '두 개 만들었어요.' }]
+      ],
+      (request, guard) => guard.respond(request.requestId, true),
+      5,
+      scopes()
+    )
+    await h.agent.run('a, b 만들어줘')
+    expect(h.executed.map((item) => path.basename(String(item.args.path)))).toEqual(['a.txt', 'b.txt'])
+  })
+
+  it('작업 폴더 밖에 파일을 만들려 하면 승인도 묻지 않고 막고, 어디에 만들 수 있는지 알려 준다', async () => {
+    for (const target of [path.join(outside, 'new.txt'), path.join(allowed, 'new.txt')]) {
+      const h = harness([[call('write_file', { path: target, content: 'x' })], [{ content: '거기에는 만들 수 없어요.' }]], undefined, 5, scopes())
+      await h.agent.run('여기에 만들어줘')
+      expect(h.approvals).toEqual([])
+      expect(h.executed).toEqual([])
+      expect(fs.existsSync(target)).toBe(false)
+      const told = h.llm.seen[1].find((message) => message.role === 'tool')?.content ?? ''
+      expect(told).toContain('[차단됨]')
+      expect(told).toContain(workspace)
+    }
+  })
+
+  it('밖의 파일을 작업 폴더로 복사해 올 수 있고(승인 후), 밖의 파일은 옮기거나 지울 수 없다', async () => {
+    const source = path.join(outside, 'notes.txt')
+    const h = harness(
+      [
+        [call('copy_file', { source, destination: workspace })],
+        [call('move_file', { source, destination: path.join(workspace, 'moved.txt') })],
+        [call('delete_file', { path: source })],
+        [{ content: '복사만 했어요.' }]
+      ],
+      (request, guard) => guard.respond(request.requestId, true),
+      5,
+      scopes()
+    )
+    await h.agent.run('notes.txt 가져와줘')
+
+    expect(fs.readFileSync(path.join(workspace, 'notes.txt'), 'utf8')).toBe('장보기\n운동\n')
+    expect(fs.existsSync(source)).toBe(true)
+    expect(h.trashed).toEqual([])
+    expect(h.auditLines()).toMatchObject([
+      { tool: 'copy_file', decision: 'approved', outcome: 'ok' },
+      { tool: 'move_file', decision: 'blocked', outcome: 'not-run' },
+      { tool: 'delete_file', decision: 'blocked', outcome: 'not-run' }
+    ])
   })
 })
 
@@ -323,10 +455,10 @@ describe('말만 하고 멈춘 모델 떠밀기', () => {
   })
 
   it('예고만 하고 도구를 부르지 않으면 이어서 하도록 한 번 더 시킨다', async () => {
-    const h = harness([[{ content: '파일 정보를 확인하겠습니다.' }], [call('get_file_info', { path: '.' })], [{ content: '3바이트예요.' }]])
+    const h = harness([[{ content: '파일 정보를 확인하겠습니다.' }], [call('directory_tree', { path: '.' })], [{ content: '3바이트예요.' }]])
     await h.agent.run('얼마나 커?')
 
-    expect(h.executed).toEqual([{ name: 'get_file_info', args: { path: allowed } }])
+    expect(h.executed).toEqual([{ name: 'directory_tree', args: { path: allowed } }])
     expect(h.llm.seen).toHaveLength(3)
     expect(h.llm.seen[1].at(-1)).toMatchObject({ role: 'user' })
     expect(h.llm.seen[1].at(-1)?.content).toContain('도구로 실행')
