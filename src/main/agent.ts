@@ -13,6 +13,7 @@ import { buildApprovalRequest } from './approvalView'
 import type { AuditLog } from './audit'
 import type { Guard, ToolCall } from './guard'
 import type { LlmClient, LlmMessage, LlmTool, LlmToolCall } from './llm'
+import { PoliteStream } from './politeness'
 import type { ToolRuntime } from './tools'
 
 export interface AgentOptions {
@@ -185,22 +186,34 @@ export class Agent {
         emit({ type: 'status', runId, text: '생각하는 중...' })
 
         const messageId = `${runId}:m${iteration}`
+        /** 모델이 보낸 그대로 */
+        let raw = ''
+        /** 화면과 대화 기록에 남는 글: 반말 어미를 존댓말로 다듬은 것 (politeness.ts) */
         let content = ''
         let started = false
         let cut = false
         const requested: LlmToolCall[] = []
+        // 파일 내용을 그대로 옮겨 적은 문장은 다듬지 않는다
+        const polite = new PoliteStream({
+          isVerbatim: (sentence) => this.history.some((item) => item.role === 'tool' && item.content.includes(sentence))
+        })
+        const show = (text: string): void => {
+          if (text === '') return
+          if (!started) {
+            started = true
+            emit({ type: 'assistant-start', runId, messageId })
+            emit({ type: 'status', runId, text: '답하는 중...' })
+          }
+          content += text
+          emit({ type: 'token', runId, messageId, text })
+        }
         for await (const chunk of llm.chat(this.contextMessages(), llmTools, signal)) {
           signal.throwIfAborted()
           if (chunk.truncated) cut = true
           if (chunk.content) {
-            if (!started) {
-              started = true
-              emit({ type: 'assistant-start', runId, messageId })
-              emit({ type: 'status', runId, text: '답하는 중...' })
-            }
-            content += chunk.content
-            emit({ type: 'token', runId, messageId, text: chunk.content })
-            if (isRepeating(content)) {
+            raw += chunk.content
+            show(polite.push(chunk.content))
+            if (isRepeating(raw)) {
               cut = true
               break
             }
@@ -208,6 +221,7 @@ export class Agent {
           if (chunk.toolCalls) requested.push(...chunk.toolCalls)
         }
         signal.throwIfAborted()
+        show(polite.flush())
 
         if (cut) {
           // 끊긴 응답은 앞부분만 기록에 남긴다. (전부 남기면 다음 대화까지 같은 말을 따라 한다)
@@ -215,7 +229,7 @@ export class Agent {
           throw new ResponseCutError()
         }
 
-        const calls = (requested.length > 0 ? requested : extractInlineToolCalls(content)).map(normalizeCall)
+        const calls = (requested.length > 0 ? requested : extractInlineToolCalls(raw)).map(normalizeCall)
         remember({
           role: 'assistant',
           content,

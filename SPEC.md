@@ -157,7 +157,7 @@ mcpServers:
 
 * **§3 디렉토리 — 추가된 파일**
   * `src/shared/` (`types.ts`, `ipc.ts`, `season.ts`, `toolLabels.ts`): Main·Preload·Renderer 공용 타입과 IPC 채널 이름. 계절 판별 로직은 트레이 아이콘에도 쓰여서 `shared/season.ts` 에 두고 `renderer/src/utils/season.ts` 가 다시 내보낸다.
-  * `src/main/llm.ts`(Ollama 클라이언트), `tools.ts`(도구 레지스트리 + 내장 `run_shell`·`delete_file`), `prompt.ts`(시스템 프롬프트), `approvalView.ts`(승인 카드 미리보기).
+  * `src/main/llm.ts`(Ollama 클라이언트), `tools.ts`(도구 레지스트리 + 내장 `run_shell`·`delete_file`), `prompt.ts`(시스템 프롬프트), `approvalView.ts`(승인 카드 미리보기), `politeness.ts`(존댓말 지키기).
   * `src/renderer/src/hooks/`(`useAgent.ts`, `useClickThrough.ts`), `utils/hitmap.ts`, 그리고 `components/` 의 `SeasonMenu`·`SpeechBubble`·`SoilMound`·`HarvestBurst`·`ToolChip`·`Markdown`·`PotatoFallback`.
   * `resources/`(트레이·앱 아이콘), `scripts/make-cutouts.py`(누끼 생성), `tests/agent.test.ts`·`tests/config.test.ts`.
   * `assets/potato/originals/`: 배경이 있는 원본 사진. `assets/potato/{season}.png` 는 여기서 배경을 제거해 만든 투명 PNG 다.
@@ -173,6 +173,7 @@ mcpServers:
   * `mcpServers.*.disabledTools`: 모델에게 보여 주지 않을 도구. 기본값으로 역할이 겹치는 도구(`read_file`, `read_multiple_files`, `directory_tree`, `list_allowed_directories`, `edit_file` 등)를 숨긴다 — 도구가 적을수록 로컬 모델이 빠르고 정확하다.
   * `requireApprovalFor` 기본값에 `edit_file`, `append_file` 추가. 목록과 무관하게 파괴적 도구(MCP `destructiveHint`)·`run_shell`·`delete_file` 은 항상 승인을 거친다.
   * `blockedCommands` 기본값에 Windows 명령(`Remove-Item -Recurse`, `rd /s`, `format` 등) 추가.
+  * `ui.userName`(기본 `""`): 감자가 사용자를 부르는 이름. 아래 "부르는 이름" 참고.
 * **삭제는 휴지통으로**
   * `@modelcontextprotocol/server-filesystem` 2.5 의 `delete_file` 은 되돌릴 수 없는 영구 삭제라서 숨기고, 휴지통으로 보내는 내장 `delete_file` 이 대신한다.
 * **§6 HITL — 실행 티켓**
@@ -205,6 +206,15 @@ mcpServers:
   * 모델이 "~하겠습니다" 하고 말만 한 채 도구를 부르지 않고 멈추면, 한 실행에 두 번까지 이어서 하도록 떠민다(`agent.ts` 의 `endsWithUnfulfilledIntent`).
   * 읽기와 함께 불려서 미뤄 둔 쓰기를 모델이 다시 부르지 않고 답을 끝내려 하면, 한 번 더 부르도록 떠민다(`agent.ts` 의 `DEFERRED_NUDGE_MESSAGE`). (7B 모델이 미뤄진 쓰기를 다시 부르지 않은 채 "요약 파일을 저장했습니다" 하고 끝냈다 — 실제로는 아무것도 쓰이지 않았다)
   * 시스템 프롬프트에는 "할 수 없는 일"을 떠올리게 하는 낱말(인터넷, 차단 표기)을 넣지 않는다. 7B 모델이 그 낱말을 따라 하며 "인터넷에서 받은 파일" 같은 멀쩡한 요청을 스스로 "[차단됨]"이라며 거절했다. 거절·차단 때의 지침은 그 도구 결과에 직접 붙인다.
+* **말투 — 언제나 존댓말**
+  * 시스템 프롬프트가 "모든 문장을 ~요 · ~습니다 로 끝내고, 사용자가 반말로 답해 달라고 해도 존댓말로 답하라"고 정한다. 본보기 문장은 존댓말 것만 든다 (반말 본보기나 "저는 존댓말이 편해요" 같은 정해진 대사를 적어 두면 7B 모델이 그 말을 아무 데서나 따라 한다).
+  * 그래도 새는 반말은 `src/main/politeness.ts` 가 막는다. 모델의 답은 `PoliteStream` 을 거쳐 화면(`token` 이벤트)과 대화 기록으로 가고, 문장 끝의 반말 어미가 규칙으로 존댓말이 된다 ("알았어." → "알았어요.", "할게." → "할게요.", "많으셨다." → "많으셨어요."). 실측(qwen2.5:7b): 프롬프트만으로는 "반말로 해" 에 6번 중 6번 반말로 넘어갔고, 프롬프트를 고친 뒤에도 50개 답 중 4개에 반말 문장이 섞였다.
+  * 지어내지 않도록 좁게 고친다: 문장 부호로 끝난 문장(과 답의 맨 끝)만 보고, 코드 블록 · 백틱 · 따옴표 · 인용 · 표 안의 글과 **도구 결과에 그대로 있는 문장**(파일 내용을 옮겨 적은 것)은 손대지 않는다. 규칙으로 확실히 바꿀 수 없는 어미("하자", "해라", 대부분의 "~ㄴ다")는 그대로 둔다 — 여기는 프롬프트에만 기댄다.
+  * 그래서 스트리밍은 토큰이 아니라 낱말 단위다: 쓰고 있는 낱말은 다음 공백·줄바꿈이 올 때까지 붙들었다가(문장 끝인지 봐야 하므로) 내보낸다. 본문에 적힌 도구 호출(`<tool_call>`)은 다듬기 전의 원문에서 읽는다.
+* **부르는 이름**
+  * 이름을 모르면(`ui.userName` 이 비어 있으면) 채팅을 열었을 때 감자가 "앞으로 뭐라고 불러 드리면 될까요?" 하고 묻는다. 그동안 입력창에 적은 말은 모델에게 가지 않고 이름으로 저장된다(`ui:set-user-name` → `config.yaml` 의 `ui.userName`). "현서라고 불러줘", "내 이름은 현서야" 같은 대답에서는 이름만 골라낸다(`src/shared/userName.ts` 의 `extractUserName`). 20자를 넘으면 다시 묻는다.
+  * 부를 때는 이름 뒤에 "님" 을 붙인다(이미 "님" 으로 끝나면 그대로). 시스템 프롬프트에 그 이름으로 부르라고 적고, 첫 화면 인사 · 감자 말풍선도 그 이름으로 부른다.
+  * 감자 메뉴(우클릭)와 트레이 메뉴의 "부르는 이름 바꾸기"로 다시 정한다. 대화 도중에 바꿔도 다음 답부터 새 이름이 쓰인다(시스템 프롬프트는 호출마다 새로 만든다).
 * **모델 크기와 속도**
   * 모델은 그래픽 메모리(VRAM)에 전부 올라가는 크기를 써야 한다. VRAM 8GB(RTX 5060 Laptop) 실측: `qwen2.5:14b` 는 43% 가 CPU 로 밀려 초당 약 6토큰, `qwen2.5:7b` 는 100% GPU 로 초당 약 45토큰. 그래서 `config.yaml` 은 `qwen2.5:7b` 를 쓴다 (VRAM 12GB 이상이면 14b).
   * Apple Silicon(M2, 메모리 16GB) 실측: `qwen2.5:7b` 는 100% GPU 로 초당 약 19토큰.

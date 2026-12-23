@@ -1,5 +1,5 @@
 import { motion } from 'framer-motion'
-import { Check, LocateFixed, Minus, Plus, Power, Sparkles, SquarePen } from 'lucide-react'
+import { Check, LocateFixed, Minus, PencilLine, Plus, Power, Sparkles, SquarePen } from 'lucide-react'
 import { POTATO_SCALE_MAX, POTATO_SCALE_MIN } from '@shared/layout'
 import { SEASONS, type Season, type SeasonOverride } from '@shared/types'
 import { potatoImage, resolveSeason, SEASON_ICON, SEASON_LABEL, SEASON_OUTFIT } from '../utils/season'
@@ -43,10 +43,14 @@ interface SeasonMenuProps {
   /** 감자를 끌어서 옮겨 놓았는가 */
   moved: boolean
   hasConversation: boolean
+  /** 감자가 사용자를 부르는 말 ("현서님"). 아직 이름을 모르면 빈 문자열 */
+  calledAs: string
   onSelect: (value: SeasonOverride) => void
   onScale: (scale: number) => void
   onResetPosition: () => void
   onNewChat: () => void
+  /** 부르는 이름을 다시 정한다 */
+  onRename: () => void
   onQuit: () => void
   onClose: () => void
 }
@@ -57,17 +61,19 @@ const STEP_BUTTON =
 const MENU_ITEM =
   'flex w-full items-center gap-2 rounded-[11px] border-0 bg-transparent px-2.5 py-[7px] text-left text-[12.5px] font-medium text-ink-2 hover:bg-paper-2'
 
-/** 계절 옷 고르기 + 감자 크기 + 새 대화 + 종료. 감자를 우클릭하거나 헤더의 옷 버튼으로 연다. */
+/** 계절 옷 고르기 + 감자 크기 + 새 대화 + 부르는 이름 + 종료. 감자를 우클릭하거나 헤더의 옷 버튼으로 연다. */
 export function SeasonMenu({
   value,
   placement,
   scale,
   moved,
   hasConversation,
+  calledAs,
   onSelect,
   onScale,
   onResetPosition,
   onNewChat,
+  onRename,
   onQuit,
   onClose
 }: SeasonMenuProps): React.JSX.Element {
@@ -177,6 +183,21 @@ export function SeasonMenu({
           className={MENU_ITEM}
         >
           <SquarePen size={14} />새 대화 시작
+        </button>
+      )}
+      {calledAs !== '' && (
+        <button
+          type="button"
+          role="menuitem"
+          title={`지금은 ${calledAs}이라고 불러요`}
+          onClick={() => {
+            onRename()
+            onClose()
+          }}
+          className={MENU_ITEM}
+        >
+          <PencilLine size={14} />
+          부르는 이름 바꾸기
         </button>
       )}
       <button

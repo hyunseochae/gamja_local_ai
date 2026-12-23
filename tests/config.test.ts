@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
-import { loadConfig, parseConfig, writeSeasonOverride, writeUiSetting } from '../src/main/config'
+import { loadConfig, parseConfig, writeSeasonOverride, writeUiSetting, writeUserName } from '../src/main/config'
 import { resolveSeason, seasonForMonth } from '../src/shared/season'
 
 let dir: string
@@ -125,6 +125,48 @@ describe('감자 크기·자리 설정', () => {
     fs.writeFileSync(file, 'llm:\n  model: "m"\n')
     expect(writeUiSetting(file, 'potatoScale', '0.6')).toBe(false)
     expect(fs.readFileSync(file, 'utf8')).toBe('llm:\n  model: "m"\n')
+  })
+})
+
+describe('부르는 이름 설정', () => {
+  it('기본값은 빈 이름이다 (감자가 물어본다)', () => {
+    expect(parseConfig({}, dir).ui.userName).toBe('')
+  })
+
+  it('손으로 적은 이름은 한 줄·20자로 다듬어 읽는다', () => {
+    expect(parseConfig({ ui: { userName: '  현서  ' } }, dir).ui.userName).toBe('현서')
+    expect(parseConfig({ ui: { userName: '가'.repeat(40) } }, dir).ui.userName).toBe('가'.repeat(20))
+  })
+
+  it('이름을 저장하고, 다시 바꿔도 주석과 다른 줄은 그대로다', () => {
+    const file = path.join(dir, 'name.yaml')
+    fs.writeFileSync(file, 'ui:\n  potatoScale: 0.7 # 크기\n  userName: "" # 이름\nllm:\n  model: "m"\n')
+    expect(writeUserName(file, '현서')).toBe(true)
+    expect(fs.readFileSync(file, 'utf8')).toContain('  userName: "현서" # 이름\n')
+    expect(loadConfig(file, dir).config.ui).toMatchObject({ userName: '현서', potatoScale: 0.7 })
+
+    expect(writeUserName(file, '김 대리')).toBe(true)
+    expect(fs.readFileSync(file, 'utf8')).toContain('  userName: "김 대리" # 이름\n')
+    expect(loadConfig(file, dir).config.ui.userName).toBe('김 대리')
+  })
+
+  it('예전 설정 파일처럼 줄이 없으면 ui: 아래에 새로 넣는다', () => {
+    const file = path.join(dir, 'name-missing.yaml')
+    fs.writeFileSync(file, 'ui:\n  seasonOverride: "winter"\nllm:\n  model: "m"\n')
+    expect(writeUserName(file, '현서')).toBe(true)
+    const loaded = loadConfig(file, dir)
+    expect(loaded.error).toBeUndefined()
+    expect(loaded.config.ui).toMatchObject({ userName: '현서', seasonOverride: 'winter' })
+  })
+
+  it('따옴표나 역슬래시가 섞인 이름도 설정 파일을 깨뜨리지 않는다', () => {
+    const file = path.join(dir, 'name-quotes.yaml')
+    fs.writeFileSync(file, 'ui:\n  userName: ""\nllm:\n  model: "m"\n')
+    expect(writeUserName(file, '현"서\\n: #')).toBe(true)
+    const loaded = loadConfig(file, dir)
+    expect(loaded.error).toBeUndefined()
+    expect(loaded.config.ui.userName).toBe('현서n:')
+    expect(loaded.config.llm.model).toBe('m')
   })
 })
 

@@ -60,6 +60,8 @@ export interface Bootstrap {
   platform: string
   seasonOverride: SeasonOverride
   overlay: OverlayState
+  /** 감자가 사용자를 부르는 이름. 아직 정하지 않았으면 빈 문자열 (채팅을 열면 감자가 물어본다) */
+  userName: string
   model: string
   /** 파일을 옮기고 지울 수 있는 폴더 (절대 경로) */
   allowedDirectories: string[]
@@ -91,11 +93,16 @@ export type UiCommand =
   | { type: 'open-chat' }
   | { type: 'season-changed'; seasonOverride: SeasonOverride }
   | { type: 'overlay-changed'; overlay: OverlayState }
+  /** 부르는 이름을 다시 정한다 (채팅을 열고 감자가 이름을 물어본다) */
+  | { type: 'ask-name' }
 
 export interface SendResult {
   ok: boolean
   error?: string
 }
+
+/** "뭐라고 불러 드릴까요?" 에 한 대답을 저장한 결과. name 은 대답에서 골라낸 이름 */
+export type UserNameResult = { ok: true; name: string } | { ok: false; error: string }
 
 /** 창 안에서의 커서 위치(CSS px). 창 밖이면 null */
 export type CursorPoint = { x: number; y: number } | null
@@ -110,6 +117,8 @@ export interface PotatoApi {
   setSeasonOverride(value: SeasonOverride): Promise<SeasonOverride>
   /** 감자 크기 배율을 바꾼다 (설정 파일에 저장된다) */
   setPotatoScale(scale: number): void
+  /** 감자가 부를 이름을 정한다. "현서라고 불러줘" 같은 대답에서 이름만 골라 저장한다 */
+  setUserName(answer: string): Promise<UserNameResult>
   /** 감자를 집어 들었다 — 놓을 때까지 창이 커서를 따라다닌다 */
   startDrag(): void
   /** 감자를 내려놓았다 — 그 자리에 심고 위치를 저장한다. 결과는 overlay-changed 로 온다 */

@@ -144,6 +144,8 @@ export interface AgentController {
   /** 승인을 기다리는 카드 수 */
   pendingApprovals: number
   send: (text: string) => Promise<void>
+  /** 대화 중간에 안내 한 줄을 끼워 넣는다 (모델에게는 가지 않는다) */
+  notify: (text: string) => void
   abort: () => void
   reset: () => void
   respond: (requestId: string, approved: boolean) => void
@@ -173,6 +175,8 @@ export function useAgent(): AgentController {
     }
   }, [])
 
+  const notify = useCallback((text: string) => dispatch({ type: 'notice', tone: 'info', text }), [])
+
   const abort = useCallback(() => window.potato.abort(), [])
 
   const reset = useCallback(() => {
@@ -197,6 +201,7 @@ export function useAgent(): AgentController {
     finishedReason: state.finishedReason,
     pendingApprovals,
     send,
+    notify,
     abort,
     reset,
     respond

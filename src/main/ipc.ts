@@ -2,7 +2,7 @@
 import { ipcMain, screen, type BrowserWindow, type IpcMainEvent, type IpcMainInvokeEvent } from 'electron'
 import { IPC } from '@shared/ipc'
 import { isSeasonOverride } from '@shared/season'
-import type { Bootstrap, CursorPoint, Health, SeasonOverride, SendResult } from '@shared/types'
+import type { Bootstrap, CursorPoint, Health, SeasonOverride, SendResult, UserNameResult } from '@shared/types'
 import type { Agent } from './agent'
 import type { Guard } from './guard'
 import type { LlmClient } from './llm'
@@ -19,6 +19,8 @@ export interface IpcContext {
   tools: ToolRuntime
   bootstrap: () => Bootstrap
   setSeasonOverride: (value: SeasonOverride) => SeasonOverride
+  /** 사용자의 대답에서 이름을 골라 저장한다 */
+  setUserName: (answer: unknown) => UserNameResult
   placement: WindowPlacement
   quit: () => void
 }
@@ -111,6 +113,11 @@ export function registerIpc(context: IpcContext): void {
   ipcMain.handle(IPC.setSeasonOverride, (event, value: unknown): SeasonOverride | null => {
     if (!trusted(event) || !isSeasonOverride(value)) return null
     return context.setSeasonOverride(value)
+  })
+
+  ipcMain.handle(IPC.setUserName, (event, answer: unknown): UserNameResult => {
+    if (!trusted(event)) return { ok: false, error: '허용되지 않은 요청입니다.' }
+    return context.setUserName(answer)
   })
 
   ipcMain.handle(IPC.send, (event, text: unknown): SendResult => {

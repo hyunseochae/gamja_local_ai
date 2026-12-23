@@ -9,14 +9,23 @@ import { pathToFileURL } from 'node:url'
 import { IPC } from '@shared/ipc'
 import { WINDOW_MAX_HEIGHT, WINDOW_WIDTH } from '@shared/layout'
 import { resolveSeason, SEASON_LABEL } from '@shared/season'
-import { SEASONS, type AgentEvent, type ApprovalRequest, type Season, type SeasonOverride, type UiCommand } from '@shared/types'
+import {
+  SEASONS,
+  type AgentEvent,
+  type ApprovalRequest,
+  type Season,
+  type SeasonOverride,
+  type UiCommand,
+  type UserNameResult
+} from '@shared/types'
+import { extractUserName, USER_NAME_MAX, userNameLength } from '@shared/userName'
 import autumnIcon from '../../resources/tray/autumn.png?asset'
 import springIcon from '../../resources/tray/spring.png?asset'
 import summerIcon from '../../resources/tray/summer.png?asset'
 import winterIcon from '../../resources/tray/winter.png?asset'
 import { Agent } from './agent'
 import { AuditLog } from './audit'
-import { loadConfig, writeSeasonOverride, writeUiSetting } from './config'
+import { loadConfig, writeSeasonOverride, writeUiSetting, writeUserName } from './config'
 import { Guard, isInside } from './guard'
 import { registerIpc } from './ipc'
 import { OllamaClient } from './llm'
@@ -219,6 +228,19 @@ function start(): void {
     if (!window.isDestroyed()) window.webContents.send(channel, payload)
   }
 
+  // 감자가 사용자를 부르는 이름. 비어 있으면 채팅을 처음 열 때 감자가 물어보고, 대답은 config.yaml 에 저장된다.
+  let userName = config.ui.userName
+  const setUserName = (answer: unknown): UserNameResult => {
+    const name = extractUserName(answer)
+    if (name === '') return { ok: false, error: '이름을 알아듣지 못했어요. 불리고 싶은 이름만 적어 주세요.' }
+    if (userNameLength(name) > USER_NAME_MAX) {
+      return { ok: false, error: `이름이 너무 길어요. ${USER_NAME_MAX}자 안쪽으로 불리고 싶은 이름만 적어 주세요.` }
+    }
+    userName = name
+    if (loaded.path && !loaded.error) writeUserName(loaded.path, name)
+    return { ok: true, name }
+  }
+
   const agent = new Agent({
     llm,
     tools,
@@ -227,7 +249,15 @@ function start(): void {
     emit: (event) => send(IPC.agentEvent, event),
     requestApproval: (request) => send(IPC.approvalRequest, request),
     systemPrompt: () =>
-      buildSystemPrompt({ allowedDirectories, outputDirectories, readEverywhere, knownFolders, platform: process.platform, now: new Date() }),
+      buildSystemPrompt({
+        allowedDirectories,
+        outputDirectories,
+        readEverywhere,
+        knownFolders,
+        userName,
+        platform: process.platform,
+        now: new Date()
+      }),
     maxToolIterations: config.llm.maxToolIterations,
     // 한국어·영어가 섞인 글은 토큰당 대략 2~3자. 절반은 도구 목록과 응답 몫으로 남긴다.
     historyCharBudget: Math.round(config.llm.numCtx * 1.25),
@@ -264,6 +294,12 @@ function start(): void {
     window.show()
     window.focus()
     send(IPC.command, { type: 'open-chat' })
+  }
+
+  /** 부르는 이름을 다시 정한다: 채팅을 열고 감자가 이름을 물어본다 */
+  const askName = (): void => {
+    openChat()
+    send(IPC.command, { type: 'ask-name' })
   }
 
   const quit = (): void => {
@@ -312,6 +348,7 @@ function start(): void {
           }))
         },
         { label: '감자를 원래 자리로', enabled: placement.state.moved, click: () => placement.resetPosition() },
+        { label: '부르는 이름 바꾸기', click: askName },
         { type: 'separator' },
         { label: '설정 파일 열기', enabled: loaded.path !== null, click: () => loaded.path && void shell.openPath(loaded.path) },
         { label: '감사 로그 폴더 열기', click: () => (fs.mkdirSync(logDir, { recursive: true }), void shell.openPath(logDir)) },
@@ -333,6 +370,7 @@ function start(): void {
       platform: process.platform,
       seasonOverride,
       overlay: placement.state,
+      userName,
       model: config.llm.model,
       allowedDirectories,
       outputDirectories,
@@ -341,6 +379,7 @@ function start(): void {
       configError: loaded.error
     }),
     setSeasonOverride,
+    setUserName,
     placement,
     quit
   })

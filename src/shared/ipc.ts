@@ -11,6 +11,7 @@ export const IPC = {
   quit: 'app:quit',
   setSeasonOverride: 'ui:set-season-override',
   setPotatoScale: 'ui:set-potato-scale',
+  setUserName: 'ui:set-user-name',
   command: 'ui:command',
   send: 'agent:send',
   abort: 'agent:abort',

@@ -176,13 +176,60 @@ function SetupNotice({
   )
 }
 
+/** 이름을 아직 모르거나(first) 다시 정할 때(rename) 감자가 건네는 질문. 대답은 아래 입력창에 적는다. */
+function NameAsk({
+  mode,
+  calledAs,
+  error,
+  onCancel
+}: {
+  mode: 'first' | 'rename'
+  calledAs: string
+  error: string
+  onCancel: () => void
+}): React.JSX.Element {
+  return (
+    <div role="group" aria-label="이름 묻기" className={mode === 'first' ? 'flex min-h-full flex-col justify-center px-1 pb-1 pt-3' : 'px-1 pb-1 pt-2'}>
+      <p className="m-0 text-[20px] font-bold leading-tight tracking-[-0.02em] text-ink">
+        {mode === 'first' ? '안녕하세요, 저는 감자예요!' : '뭐라고 불러 드릴까요?'}
+      </p>
+      <p className="m-0 mt-1.5 text-[13.5px] leading-snug text-ink">
+        {mode === 'first' ? '앞으로 뭐라고 불러 드리면 될까요?' : `지금은 ${calledAs}이라고 부르고 있어요.`}
+      </p>
+      <p className="m-0 mt-1 break-keep text-[12px] leading-snug text-ink-3">
+        아래에 불리고 싶은 이름을 적어 주세요. {mode === 'first' && '나중에 감자 메뉴에서 바꿀 수 있어요.'}
+      </p>
+      {error !== '' && (
+        <p role="alert" className="m-0 mt-2 text-[12px] leading-snug text-danger">
+          {error}
+        </p>
+      )}
+      {mode === 'rename' && (
+        <button
+          type="button"
+          onClick={onCancel}
+          className="mt-2.5 flex h-[30px] items-center rounded-full border border-line bg-white px-3 text-[12px] font-medium text-ink-2 hover:bg-paper-2"
+        >
+          그대로 둘게요
+        </button>
+      )}
+    </div>
+  )
+}
+
 function Welcome({
   season,
   bootstrap,
+  calledAs,
+  justNamed,
   onPick
 }: {
   season: Season
   bootstrap: Bootstrap | null
+  /** 감자가 사용자를 부르는 말 ("현서님") */
+  calledAs: string
+  /** 방금 이름을 알려 주었다 — 계절 인사 대신 그 이름으로 부르겠다고 답한다 */
+  justNamed: boolean
   onPick: (text: string) => void
 }): React.JSX.Element {
   const folders = bootstrap?.allowedDirectories ?? []
@@ -198,8 +245,12 @@ function Welcome({
 
   return (
     <div className="flex min-h-full flex-col justify-center px-1 pb-1 pt-3">
-      <p className="m-0 text-[20px] font-bold leading-tight tracking-[-0.02em] text-ink">무엇을 도와드릴까요?</p>
-      <p className="m-0 mt-1.5 text-[13px] leading-snug text-ink-2">{SEASON_GREETING[season]}</p>
+      <p className="m-0 break-keep text-[20px] font-bold leading-tight tracking-[-0.02em] text-ink">
+        {calledAs ? `${calledAs}, 무엇을 도와드릴까요?` : '무엇을 도와드릴까요?'}
+      </p>
+      <p className="m-0 mt-1.5 text-[13px] leading-snug text-ink-2">
+        {justNamed && calledAs ? `반갑습니다! 앞으로 ${calledAs}이라고 부를게요.` : SEASON_GREETING[season]}
+      </p>
       <div className="mt-4 flex flex-col gap-1.5">
         {suggestions.map(({ icon: Icon, text }) => (
           <button
@@ -274,6 +325,13 @@ interface ChatPopupProps {
   potato: PotatoSize
   layout: OverlayLayout
   bootstrap: Bootstrap | null
+  /** 감자가 사용자를 부르는 말 ("현서님"). 아직 이름을 모르면 빈 문자열 */
+  calledAs: string
+  /** 이름을 묻는 중인가: 처음(first) · 메뉴에서 다시 정하기(rename) · 아님(null) */
+  nameAsk: 'first' | 'rename' | null
+  /** 이름을 묻는 동안 입력창에 적은 대답을 저장한다. 문제가 있으면 안내 문구를 돌려준다 */
+  onAnswerName: (answer: string) => Promise<string | null>
+  onCancelRename: () => void
   health: Health | null
   checkingHealth: boolean
   onRecheck: () => void
@@ -289,6 +347,10 @@ export function ChatPopup({
   potato,
   layout,
   bootstrap,
+  calledAs,
+  nameAsk,
+  onAnswerName,
+  onCancelRename,
   health,
   checkingHealth,
   onRecheck,
@@ -298,6 +360,10 @@ export function ChatPopup({
   onClose
 }: ChatPopupProps): React.JSX.Element {
   const [draft, setDraft] = useState('')
+  const [nameError, setNameError] = useState('')
+  const [savingName, setSavingName] = useState(false)
+  /** 이 채팅창을 연 동안 이름을 알려 주었다 */
+  const [justNamed, setJustNamed] = useState(false)
   const scrollRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLTextAreaElement>(null)
   /** 사용자가 위로 올려 보고 있지 않을 때만 새 내용에 맞춰 아래로 따라간다 */
@@ -309,15 +375,17 @@ export function ChatPopup({
   const tailOffset = POTATO_SIDE_MARGIN + potato.width / 2 - PANEL_MARGIN - 8
   const originX = layout.side === 'right' ? `calc(100% - ${tailOffset + 8}px)` : `${tailOffset + 8}px`
 
+  // 열릴 때, 그리고 이름을 묻기 시작할 때 입력창에 커서를 둔다
   useEffect(() => {
+    setNameError('')
     const timer = window.setTimeout(() => inputRef.current?.focus(), 140)
     return () => window.clearTimeout(timer)
-  }, [])
+  }, [nameAsk])
 
   useLayoutEffect(() => {
     const element = scrollRef.current
     if (element && stickToBottom.current) element.scrollTop = element.scrollHeight
-  }, [agent.items, agent.running, health])
+  }, [agent.items, agent.running, health, nameAsk, nameError])
 
   // 입력창 높이를 내용에 맞춘다 (최대 4줄)
   useLayoutEffect(() => {
@@ -327,9 +395,35 @@ export function ChatPopup({
     input.style.height = `${Math.min(input.scrollHeight, 88)}px`
   }, [draft])
 
+  /** 이름을 묻는 동안에는 입력창에 적은 말이 모델에게 가지 않고 이름으로 저장된다 */
+  const answerName = async (text: string): Promise<void> => {
+    if (savingName) return
+    setSavingName(true)
+    const error = await onAnswerName(text)
+    setSavingName(false)
+    setNameError(error ?? '')
+    if (error) return
+    setDraft('')
+    setJustNamed(true)
+  }
+
+  // 대화 도중에 이름을 바꿨다면 바뀐 이름을 대화 안에 한 줄로 알린다 (첫 화면에서는 인사말이 알려 준다)
+  const named = useRef(calledAs)
+  const hasConversation = agent.items.length > 0
+  const { notify } = agent
+  useEffect(() => {
+    if (calledAs !== named.current && calledAs !== '' && hasConversation) notify(`이제부터 ${calledAs}이라고 부를게요.`)
+    named.current = calledAs
+  }, [calledAs, hasConversation, notify])
+
   const submit = (text: string): void => {
-    if (agent.running || text.trim() === '') return
+    if (text.trim() === '') return
     stickToBottom.current = true
+    if (nameAsk) {
+      void answerName(text)
+      return
+    }
+    if (agent.running) return
     setDraft('')
     void agent.send(text)
   }
@@ -407,14 +501,19 @@ export function ChatPopup({
           <div className="flex min-h-full flex-col gap-2">
             {problem && <SetupNotice problem={problem} checking={checkingHealth} onRecheck={onRecheck} />}
             {agent.items.length === 0 ? (
-              // 준비가 안 됐을 때는 안내만 보여 준다
-              !problem && <Welcome season={season} bootstrap={bootstrap} onPick={submit} />
+              nameAsk ? (
+                <NameAsk mode={nameAsk} calledAs={calledAs} error={nameError} onCancel={onCancelRename} />
+              ) : (
+                // 준비가 안 됐을 때는 안내만 보여 준다
+                !problem && <Welcome season={season} bootstrap={bootstrap} calledAs={calledAs} justNamed={justNamed} onPick={submit} />
+              )
             ) : (
               <>
                 {agent.items.map((item) => (
                   <Message key={item.id} item={item} agent={agent} />
                 ))}
                 {showTyping && <TypingDots />}
+                {nameAsk && <NameAsk mode={nameAsk} calledAs={calledAs} error={nameError} onCancel={onCancelRename} />}
               </>
             )}
           </div>
@@ -427,7 +526,7 @@ export function ChatPopup({
               ref={inputRef}
               rows={1}
               value={draft}
-              placeholder="감자에게 부탁해 보세요"
+              placeholder={nameAsk ? '불리고 싶은 이름을 적어 주세요' : '감자에게 부탁해 보세요'}
               aria-label="메시지 입력"
               className="thin-scroll max-h-[88px] min-w-0 flex-1 resize-none border-0 bg-transparent py-[6px] text-[13.5px] leading-[1.45] text-ink outline-none placeholder:text-ink-3"
               onChange={(event) => setDraft(event.target.value)}
@@ -439,7 +538,7 @@ export function ChatPopup({
                 }
               }}
             />
-            {agent.running ? (
+            {agent.running && !nameAsk ? (
               <button
                 type="button"
                 aria-label="멈추기"
@@ -454,7 +553,7 @@ export function ChatPopup({
                 type="button"
                 aria-label="보내기"
                 title="보내기 (Enter)"
-                disabled={draft.trim() === ''}
+                disabled={draft.trim() === '' || savingName}
                 onClick={() => submit(draft)}
                 className="grid size-[32px] shrink-0 place-items-center rounded-full border-0 bg-accent text-white transition-colors hover:bg-accent-deep disabled:bg-paper-3 disabled:text-ink-3"
               >

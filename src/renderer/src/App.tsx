@@ -10,6 +10,7 @@ import {
   type PotatoSize
 } from '@shared/layout'
 import type { Bootstrap, Health, OverlayState, SeasonOverride } from '@shared/types'
+import { callName } from '@shared/userName'
 import { ChatPopup, chatPanelInsets } from './components/ChatPopup'
 import { PotatoWidget } from './components/PotatoWidget'
 import { SeasonMenu, type MenuPlacement } from './components/SeasonMenu'
@@ -63,6 +64,15 @@ export default function App(): React.JSX.Element {
   /** 메뉴에서 마지막으로 크기를 바꾼 시각 */
   const scaledAt = useRef(0)
 
+  // 감자가 사용자를 부르는 이름. 아직 없으면 채팅을 열었을 때 감자가 먼저 물어본다.
+  const [userName, setUserName] = useState('')
+  /** 메뉴에서 "부르는 이름 바꾸기"를 골라 다시 묻는 중 */
+  const [renaming, setRenaming] = useState(false)
+  const calledAs = callName(userName)
+  const calledAsRef = useRef(calledAs)
+  calledAsRef.current = calledAs
+  const nameAsk = bootstrap === null ? null : userName === '' ? 'first' : renaming ? 'rename' : null
+
   const [open, setOpen] = useState(false)
   const [menu, setMenu] = useState<{ anchor: MenuAnchor; placement: MenuPlacement } | null>(null)
   const toggleMenu = (anchor: MenuAnchor): void => setMenu((current) => (current ? null : { anchor, placement: placeMenu(anchor, layout, potato) }))
@@ -102,9 +112,12 @@ export default function App(): React.JSX.Element {
       setBootstrap(value)
       setSeasonOverride(value.seasonOverride)
       setOverlay(value.overlay)
+      setUserName(value.userName)
     })
     const hello = window.setTimeout(() => {
-      if (!openRef.current) say('안녕하세요! 저를 쏙 뽑아 주세요', 6000)
+      if (openRef.current) return
+      const name = calledAsRef.current
+      say(name ? `${name}, 안녕하세요! 저를 쏙 뽑아 주세요` : '안녕하세요! 저를 쏙 뽑아 주세요', 6000)
     }, 900)
     return () => {
       alive = false
@@ -117,7 +130,10 @@ export default function App(): React.JSX.Element {
     () =>
       window.potato.onCommand((command) => {
         if (command.type === 'open-chat') setOpen(true)
-        else if (command.type === 'season-changed') setSeasonOverride(command.seasonOverride)
+        else if (command.type === 'ask-name') {
+          setRenaming(true)
+          setOpen(true)
+        } else if (command.type === 'season-changed') setSeasonOverride(command.seasonOverride)
         else if (command.type === 'overlay-changed') {
           // 슬라이더를 움직이는 중에는 한 박자 늦게 도착한 옛 배율로 되돌아가지 않게 한다
           const sliding = Date.now() - scaledAt.current < 400
@@ -148,6 +164,19 @@ export default function App(): React.JSX.Element {
     plantTimer.current = window.setTimeout(() => setPlanting(false), 900)
   }, [])
 
+  /** "뭐라고 불러 드릴까요?" 에 한 대답을 저장한다. 문제가 있으면 그 안내 문구를, 잘 됐으면 null 을 돌려준다. */
+  const answerName = useCallback(async (answer: string): Promise<string | null> => {
+    try {
+      const result = await window.potato.setUserName(answer)
+      if (!result.ok) return result.error
+      setUserName(result.name)
+      setRenaming(false)
+      return null
+    } catch {
+      return '이름을 저장하지 못했어요. 한 번만 더 적어 주세요.'
+    }
+  }, [])
+
   const changeScale = useCallback((value: number) => {
     const potatoScale = clampScale(value)
     scaledAt.current = Date.now()
@@ -162,9 +191,11 @@ export default function App(): React.JSX.Element {
       setHarvestCount((count) => count + 1)
       setToast('')
       void checkHealth()
-    } else if (wasOpen.current && document.hasFocus()) {
+    } else {
+      // 이름을 바꾸려다 채팅을 닫았다면 그만둔 것으로 본다.
+      setRenaming(false)
       // ESC·닫기 버튼으로 닫았다면, 키보드 포커스를 원래 쓰던 앱으로 돌려준다.
-      window.potato.releaseFocus()
+      if (wasOpen.current && document.hasFocus()) window.potato.releaseFocus()
     }
     wasOpen.current = open
   }, [open, checkHealth])
@@ -202,7 +233,8 @@ export default function App(): React.JSX.Element {
   // 채팅창이 닫힌 사이에 작업이 끝나면 말풍선으로 알린다
   useEffect(() => {
     if (agent.finishedAt === 0 || openRef.current) return
-    if (agent.finishedReason === 'done') say('다 했어요! 확인해 보세요', 6000)
+    const name = calledAsRef.current
+    if (agent.finishedReason === 'done') say(name ? `${name}, 다 했어요! 확인해 보세요` : '다 했어요! 확인해 보세요', 6000)
     else if (agent.finishedReason === 'error') say('앗, 문제가 생겼어요', 6000)
     else if (agent.finishedReason === 'max-iterations') say('잠깐 멈췄어요. 확인해 주세요', 6000)
   }, [agent.finishedAt, agent.finishedReason, say])
@@ -232,6 +264,10 @@ export default function App(): React.JSX.Element {
             key="chat"
             season={season}
             bootstrap={bootstrap}
+            calledAs={calledAs}
+            nameAsk={nameAsk}
+            onAnswerName={answerName}
+            onCancelRename={() => setRenaming(false)}
             health={health}
             checkingHealth={checkingHealth}
             onRecheck={() => void checkHealth()}
@@ -282,10 +318,15 @@ export default function App(): React.JSX.Element {
             scale={overlay.potatoScale}
             moved={overlay.moved}
             hasConversation={agent.items.length > 0}
+            calledAs={calledAs}
             onSelect={selectSeason}
             onScale={changeScale}
             onResetPosition={() => window.potato.resetPosition()}
             onNewChat={agent.reset}
+            onRename={() => {
+              setRenaming(true)
+              setOpen(true)
+            }}
             onQuit={() => window.potato.quit()}
             onClose={() => setMenu(null)}
           />

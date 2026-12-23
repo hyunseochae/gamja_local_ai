@@ -8,6 +8,7 @@ import { load } from 'js-yaml'
 import { z } from 'zod'
 import { POTATO_SCALE_DEFAULT, POTATO_SCALE_MAX, POTATO_SCALE_MIN } from '@shared/layout'
 import type { SeasonOverride } from '@shared/types'
+import { sanitizeUserName } from '@shared/userName'
 import { DEFAULT_READ_BLOCKED, isPathAllowed, normalizeAllowedDirectories, normalizeReadBlocked } from './guard'
 
 export const DEFAULT_REQUIRE_APPROVAL = ['write_file', 'edit_file', 'append_file', 'copy_file', 'move_file', 'delete_file', 'run_shell']
@@ -88,7 +89,9 @@ export const ConfigSchema = z.object({
       /** 감자 크기 배율 (1 = 폭 140px) */
       potatoScale: z.number().min(POTATO_SCALE_MIN).max(POTATO_SCALE_MAX).default(POTATO_SCALE_DEFAULT),
       /** 감자가 박힌 자리의 화면 좌표 [x, y]. "auto" 면 화면 오른쪽 아래 */
-      potatoPosition: z.union([z.literal('auto'), z.tuple([z.number(), z.number()])]).default('auto')
+      potatoPosition: z.union([z.literal('auto'), z.tuple([z.number(), z.number()])]).default('auto'),
+      /** 감자가 사용자를 부르는 이름. 비어 있으면 채팅을 처음 열 때 감자가 물어본다 */
+      userName: z.string().default('')
     })
     .prefault({}),
   llm: z
@@ -141,6 +144,7 @@ function describeError(error: unknown): string {
 
 export function parseConfig(raw: unknown, home: string = os.homedir()): AppConfig {
   const config = ConfigSchema.parse(raw ?? {})
+  config.ui.userName = sanitizeUserName(config.ui.userName)
   const { security } = config
   security.allowedDirectories = normalizeAllowedDirectories(security.allowedDirectories, home)
   security.readBlockedPaths = normalizeReadBlocked(security.readBlockedPaths, home)
@@ -170,7 +174,11 @@ export function loadConfig(filePath: string | null, home: string = os.homedir())
  *
  * yamlValue 는 한 줄짜리 YAML 값이어야 한다. 예: `"summer"`, `0.8`, `[1200, 980]`
  */
-export function writeUiSetting(filePath: string, key: 'seasonOverride' | 'potatoScale' | 'potatoPosition', yamlValue: string): boolean {
+export function writeUiSetting(
+  filePath: string,
+  key: 'seasonOverride' | 'potatoScale' | 'potatoPosition' | 'userName',
+  yamlValue: string
+): boolean {
   try {
     const text = fs.readFileSync(filePath, 'utf8')
     // 값: 따옴표 문자열 · [ ... ] · 공백 없는 낱말 중 하나. 뒤따르는 주석은 그대로 둔다.
@@ -191,6 +199,11 @@ export function writeUiSetting(filePath: string, key: 'seasonOverride' | 'potato
   } catch {
     return false
   }
+}
+
+/** 사용자를 부르는 이름을 config.yaml 에 반영한다. (따옴표·역슬래시가 없는 한 줄로 다듬어서 넣는다) */
+export function writeUserName(filePath: string, name: string): boolean {
+  return writeUiSetting(filePath, 'userName', `"${sanitizeUserName(name)}"`)
 }
 
 /** 계절 수동 고정값을 config.yaml 에 반영한다. */

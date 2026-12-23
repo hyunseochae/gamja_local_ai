@@ -21,6 +21,7 @@ const api: PotatoApi = {
   getHealth: () => ipcRenderer.invoke(IPC.health),
   setSeasonOverride: (value: SeasonOverride) => ipcRenderer.invoke(IPC.setSeasonOverride, value),
   setPotatoScale: (scale) => ipcRenderer.send(IPC.setPotatoScale, scale),
+  setUserName: (answer) => ipcRenderer.invoke(IPC.setUserName, answer),
   startDrag: () => ipcRenderer.send(IPC.dragStart),
   endDrag: () => ipcRenderer.send(IPC.dragEnd),
   resetPosition: () => ipcRenderer.send(IPC.resetPosition),

@@ -301,12 +301,50 @@ describe('에이전트 HITL 플로우', () => {
     expect(h.events.at(-1)).toMatchObject({ type: 'run-end', reason: 'max-iterations' })
   })
 
-  it('답변을 토큰 단위로 스트리밍한다', async () => {
-    const h = harness([[{ content: '안녕' }, { content: '하세요' }]])
+  it('답변을 낱말 단위로 스트리밍한다 (쓰고 있는 낱말은 문장 끝인지 볼 때까지 잠깐 붙든다)', async () => {
+    const h = harness([[{ content: '안녕' }, { content: '하세요! 무엇' }, { content: '을 ' }, { content: '도와드릴까요?' }]])
     await h.agent.run('안녕')
     const tokens = h.events.filter((event) => event.type === 'token').map((event) => (event as { text: string }).text)
-    expect(tokens).toEqual(['안녕', '하세요'])
+    expect(tokens).toEqual(['안녕하세요! ', '무엇을 ', '도와드릴까요?'])
     expect(h.events.filter((event) => event.type === 'assistant-start')).toHaveLength(1)
+  })
+})
+
+describe('존댓말 지키기', () => {
+  const shown = (h: Harness): string =>
+    h.events
+      .filter((event) => event.type === 'token')
+      .map((event) => (event as { text: string }).text)
+      .join('')
+
+  it('모델이 반말로 답해도 화면과 대화 기록에는 존댓말로 남는다', async () => {
+    const h = harness([[{ content: '알았' }, { content: '어. 이제부터 친근하게 대화' }, { content: '할게. 어떤 도움이 필요해?' }], [{ content: '네.' }]])
+    await h.agent.run('반말로 해')
+    expect(shown(h)).toBe('알았어요. 이제부터 친근하게 대화할게요. 어떤 도움이 필요해요?')
+
+    // 다음 턴에 모델이 보는 자기 답도 존댓말이다 (반말이 남아 있으면 그 말투를 따라 한다)
+    await h.agent.run('고마워')
+    const seen = h.llm.seen[1].find((message) => message.role === 'assistant')
+    expect(seen?.content).toBe('알았어요. 이제부터 친근하게 대화할게요. 어떤 도움이 필요해요?')
+  })
+
+  it('도구 결과(파일 내용)를 그대로 옮긴 문장은 고치지 않는다', async () => {
+    const note = path.join(allowed, 'diary.txt')
+    fs.writeFileSync(note, '오늘은 비가 왔다.\n내일 다시 한다.\n')
+    const h = harness([
+      [call('read_text_file', { path: note })],
+      [{ content: '일기에는 이렇게 적혀 있어.\n\n오늘은 비가 왔다.\n내일 다시 한다.\n\n더 볼 게 있으면 알려줘.' }]
+    ])
+    await h.agent.run('일기 읽어줘')
+    expect(shown(h)).toBe('일기에는 이렇게 적혀 있어요.\n\n오늘은 비가 왔다.\n내일 다시 한다.\n\n더 볼 게 있으면 알려줘요.')
+  })
+
+  it('본문에 적힌 도구 호출(<tool_call>)의 인자는 건드리지 않는다', async () => {
+    const target = path.join(allowed, 'casual.txt')
+    const inline = `<tool_call>{"name": "write_file", "arguments": {"path": ${JSON.stringify(target)}, "content": "내일 다시 할게."}}</tool_call>`
+    const h = harness([[{ content: inline }], [{ content: '저장했어요.' }]], (request, guard) => guard.respond(request.requestId, true))
+    await h.agent.run('메모 저장해')
+    expect(h.executed).toEqual([{ name: 'write_file', args: { path: target, content: '내일 다시 할게.' } }])
   })
 })
 
