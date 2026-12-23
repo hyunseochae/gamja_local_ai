@@ -374,6 +374,36 @@ describe('읽기는 어디서든, 새 파일은 작업 폴더에만', () => {
     expect(h.auditLines().map((line) => line.tool)).toEqual(['read_text_file', 'write_file'])
   })
 
+  it('미뤄 둔 쓰기를 다시 부르지 않고 "저장했다"며 끝내려 하면, 한 번 더 시킨다', async () => {
+    const summary = path.join(workspace, 'summary.txt')
+    const together: LlmChunk[] = [
+      { toolCalls: [{ name: 'read_text_file', arguments: { path: path.join(outside, 'notes.txt') } }] },
+      { toolCalls: [{ name: 'write_file', arguments: { path: summary, content: '지어낸 요약' } }] }
+    ]
+    const h = harness(
+      [together, [{ content: '요약 파일을 만들었습니다.' }], [call('write_file', { path: summary, content: '장보기, 운동' })], [{ content: '저장했어요.' }]],
+      (request, guard) => guard.respond(request.requestId, true),
+      5,
+      scopes()
+    )
+    await h.agent.run('notes.txt 요약해서 저장해줘')
+
+    // 하지도 않은 일을 했다는 답으로 끝나지 않고, 실제로 쓰였다
+    expect(h.llm.seen).toHaveLength(4)
+    expect(h.llm.seen[2].at(-1)).toMatchObject({ role: 'user' })
+    expect(h.llm.seen[2].at(-1)?.content).toContain('[보류]된 도구')
+    expect(fs.readFileSync(summary, 'utf8')).toBe('장보기, 운동')
+
+    // 떠밀어도 부르지 않으면 한 번으로 그친다. 사용자에게 되묻는 답이면 떠밀지 않는다.
+    const stubborn = harness([together, [{ content: '요약 파일을 만들었습니다.' }]], undefined, 5, scopes())
+    await stubborn.agent.run('notes.txt 요약해서 저장해줘')
+    expect(stubborn.llm.seen).toHaveLength(3)
+    expect(stubborn.executed).toEqual([])
+    const asking = harness([together, [{ content: '어떤 이름으로 저장할까요?' }]], undefined, 5, scopes())
+    await asking.agent.run('notes.txt 요약해서 저장해줘')
+    expect(asking.llm.seen).toHaveLength(2)
+  })
+
   it('읽기 없이 쓰기만 여러 개면 미루지 않고 차례로 실행한다', async () => {
     const h = harness(
       [

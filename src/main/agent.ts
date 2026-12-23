@@ -98,6 +98,18 @@ class ResponseCutError extends Error {}
 const DEFERRED_MESSAGE =
   '[보류] 실행하지 않았습니다. 이 호출은 앞의 읽기 결과를 보기 전에 만들어졌습니다. 위의 결과를 확인한 뒤, 거기에 실제로 있는 내용에 맞춰 다시 호출하세요.'
 
+/**
+ * 미뤄 둔 쓰기를 다시 부르지 않고 답을 끝내려 할 때 한 번 더 떠미는 말.
+ * (7B 모델이 [보류]를 받고도 쓰기를 다시 부르지 않은 채 "요약 파일을 만들었습니다" 하고 끝냈다 — 실제로는 아무것도 쓰지 않았다)
+ */
+const DEFERRED_NUDGE_MESSAGE =
+  '(자동 안내) 방금 [보류]된 도구는 아직 실행되지 않았습니다. 위에서 읽은 실제 내용에 맞춰 그 도구를 지금 다시 호출하세요. 설명은 필요 없습니다.'
+
+/** 답변이 사용자에게 묻는 말로 끝났는가 (대답을 기다려야 하므로 떠밀지 않는다) */
+function endsWithQuestion(content: string): boolean {
+  return /[?？]["'”’)\]]*\s*$/.test(content)
+}
+
 /** 일부 모델은 도구 호출을 본문에 `<tool_call>{...}</tool_call>` 로 적는다. 그것도 호출로 인정한다. */
 function extractInlineToolCalls(content: string): LlmToolCall[] {
   const calls: LlmToolCall[] = []
@@ -165,6 +177,8 @@ export class Agent {
 
       let callCount = 0
       let nudges = 0
+      /** 읽기와 함께 불려서 미뤄 둔 쓰기가 아직 다시 불리지 않았다 */
+      let deferredWrite = false
       let finished = false
       for (let iteration = 0; iteration < maxToolIterations && !finished; iteration++) {
         signal.throwIfAborted()
@@ -209,6 +223,13 @@ export class Agent {
         })
 
         if (calls.length === 0) {
+          // 미뤄 둔 쓰기를 다시 부르지 않고 끝내려 한다면 (하지도 않은 일을 했다고 말하게 된다) 한 번 떠민다.
+          if (deferredWrite && nudges < MAX_NUDGES && !endsWithQuestion(content)) {
+            deferredWrite = false
+            nudges++
+            remember({ role: 'user', content: DEFERRED_NUDGE_MESSAGE })
+            continue
+          }
           // 다음 단계를 말로만 예고하고 멈췄다면, 몇 번까지는 이어서 하도록 떠민다.
           if (nudges < MAX_NUDGES && llmTools.length > 0 && endsWithUnfulfilledIntent(content)) {
             nudges++
@@ -225,11 +246,13 @@ export class Agent {
           const traits = tools.traitsOf(call.name)
           if (readInThisTurn && traits && !traits.readOnly) {
             remember({ role: 'tool', content: DEFERRED_MESSAGE, tool_name: call.name })
+            deferredWrite = true
             continue
           }
           const result = await this.handleToolCall(runId, `${runId}:t${callCount++}`, call, signal)
           remember({ role: 'tool', content: result, tool_name: call.name })
           if (traits?.readOnly) readInThisTurn = true
+          else deferredWrite = false
         }
       }
 
