@@ -1,4 +1,5 @@
 /** 감자의 시스템 프롬프트 */
+import { deviceName } from '@shared/platform'
 import { baseName, folderName } from '@shared/toolLabels'
 
 export interface PromptContext {
@@ -27,12 +28,21 @@ const FOLDER_NOTES: Record<string, string> = {
   documents: '문서 파일',
   pictures: '사진·그림',
   music: '음악',
-  videos: '동영상'
+  videos: '동영상',
+  movies: '동영상'
 }
 
-function describeFolder(dir: string, withNote = true): string {
-  const note = withNote ? FOLDER_NOTES[baseName(dir).toLowerCase()] : undefined
-  return `- ${folderName(dir)} 폴더 = ${dir}${note ? `  (${note})` : ''}`
+/** macOS 의 Finder 가 보여 주는 이름. 사용자는 이 이름으로 부르기도 한다 ("데스크탑에 있는 파일") */
+const MAC_FOLDER_ALIASES: Record<string, string> = {
+  desktop: '데스크탑',
+  pictures: '그림'
+}
+
+function describeFolder(dir: string, platform: NodeJS.Platform, withNote = true): string {
+  const key = baseName(dir).toLowerCase()
+  const note = withNote ? FOLDER_NOTES[key] : undefined
+  const alias = platform === 'darwin' ? MAC_FOLDER_ALIASES[key] : undefined
+  return `- ${folderName(dir)}${alias ? `(${alias})` : ''} 폴더 = ${dir}${note ? `  (${note})` : ''}`
 }
 
 const sameList = (a: readonly string[], b: readonly string[]): boolean =>
@@ -45,7 +55,8 @@ const sameList = (a: readonly string[], b: readonly string[]): boolean =>
 function describeScopes(context: PromptContext): string {
   const manage = context.allowedDirectories
   const create = context.outputDirectories && context.outputDirectories.length > 0 ? context.outputDirectories : manage
-  const list = (dirs: readonly string[]): string => dirs.map((dir) => describeFolder(dir)).join('\n')
+  const list = (dirs: readonly string[]): string => dirs.map((dir) => describeFolder(dir, context.platform)).join('\n')
+  const device = deviceName(context.platform)
 
   if (!context.readEverywhere && sameList(manage, create)) {
     return `## 다룰 수 있는 폴더
@@ -56,9 +67,9 @@ ${list(manage)}
 
   const known = (context.knownFolders ?? []).filter((dir) => !manage.some((other) => other.toLowerCase() === dir.toLowerCase()))
   const reading = context.readEverywhere
-    ? `### 읽기 — 이 PC 의 어느 폴더든
-어느 드라이브, 어느 폴더의 파일이든 살펴보고 읽을 수 있어. (list_directory · read_text_file · search_files · get_file_info)${
-        known.length > 0 ? `\n자주 찾는 폴더:\n${known.map((dir) => describeFolder(dir, false)).join('\n')}` : ''
+    ? `### 읽기 — 이 ${device} 의 어느 폴더든
+${context.platform === 'win32' ? '어느 드라이브, 어느 폴더' : '어느 폴더'}의 파일이든 살펴보고 읽을 수 있어. (list_directory · read_text_file · search_files · get_file_info)${
+        known.length > 0 ? `\n자주 찾는 폴더:\n${known.map((dir) => describeFolder(dir, context.platform, false)).join('\n')}` : ''
       }`
     : `### 읽기 — 아래 "정리" 폴더 안에서만`
 
@@ -84,7 +95,7 @@ export function buildSystemPrompt(context: PromptContext): string {
   const today = context.now.toLocaleDateString('ko-KR', { year: 'numeric', month: 'long', day: 'numeric', weekday: 'long' })
   const separator = context.platform === 'win32' ? '\\' : '/'
 
-  return `너는 '감자'야. 사용자의 PC에서 파일과 폴더를 대신 살펴보고 정리해 주는 데스크톱 비서(PotatoDesk)야.
+  return `너는 '감자'야. 사용자의 ${deviceName(context.platform)}에서 파일과 폴더를 대신 살펴보고 정리해 주는 데스크톱 비서(PotatoDesk)야.
 
 ${describeScopes(context)}
 

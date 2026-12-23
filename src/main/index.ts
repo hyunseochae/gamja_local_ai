@@ -36,6 +36,7 @@ const TRAY_SCALES: [number, string][] = [
 const TRAY_ICONS: Record<Season, string> = { spring: springIcon, summer: summerIcon, autumn: autumnIcon, winter: winterIcon }
 
 const isDev = !app.isPackaged
+const isMac = process.platform === 'darwin'
 const home = os.homedir()
 /** 개발 중에는 프로젝트 루트, 패키징 후에는 실행 파일이 있는 폴더 */
 const appRoot = isDev ? app.getAppPath() : path.dirname(app.getPath('exe'))
@@ -91,6 +92,10 @@ function createWindow(): BrowserWindow {
     fullscreenable: false,
     backgroundColor: '#00000000',
     title: 'PotatoDesk',
+    // macOS: 패널은 앱을 앞으로 끌어내지 않고 키 입력만 받는다. 그래서 채팅을 닫으면 쓰던 앱이 곧바로 입력을 이어받고
+    // (Windows 의 blur 와 같은 결과), 전체 화면으로 쓰는 앱 위에도 뜬다.
+    // acceptFirstMouse 가 없으면 다른 앱을 쓰다가 누른 첫 클릭은 창을 깨우는 데만 쓰여, 감자를 두 번 눌러야 뽑힌다.
+    ...(isMac ? { type: 'panel', acceptFirstMouse: true } : {}),
     webPreferences: {
       preload: path.join(__dirname, '../preload/index.js'),
       // Electron 보안 원칙 (CLAUDE.md §3-1)
@@ -105,6 +110,9 @@ function createWindow(): BrowserWindow {
   })
 
   window.setAlwaysOnTop(true, 'floating')
+  // macOS: 데스크탑(Space)을 옮겨도, 전체 화면 앱에서도 감자가 따라온다.
+  // Dock 아이콘은 이미 숨겨 두었으므로(아래 app.dock.hide) 프로세스 종류는 다시 바꾸지 않는다.
+  if (isMac) window.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true, skipTransformProcessType: true })
   // 기본 상태: 투명 영역의 클릭은 뒤쪽 창으로 통과. Renderer 가 감자·채팅창 위에서만 해제한다.
   window.setIgnoreMouseEvents(true, { forward: true })
   window.once('ready-to-show', () => window.showInactive())
@@ -191,6 +199,7 @@ function start(): void {
     mcp,
     createBuiltinTools({
       platform: process.platform,
+      home,
       allowedDirectories,
       outputDirectories,
       canRead: (target) => guard.canRead(target),
@@ -264,7 +273,11 @@ function start(): void {
 
   function refreshTray(): void {
     const season = resolveSeason(seasonOverride)
-    const icon = nativeImage.createFromPath(TRAY_ICONS[season]).resize({ width: 32, height: 32, quality: 'best' })
+    const source = nativeImage.createFromPath(TRAY_ICONS[season])
+    // macOS 의 메뉴 막대는 낮아서(약 22pt) 18pt 로 넣는다. 36px 그림을 2배율로 알려 주면 레티나 화면에서도 또렷하다.
+    const icon = isMac
+      ? nativeImage.createFromBuffer(source.resize({ width: 36, height: 36, quality: 'best' }).toPNG(), { scaleFactor: 2 })
+      : source.resize({ width: 32, height: 32, quality: 'best' })
     if (!tray) {
       tray = new Tray(icon)
       tray.setToolTip('PotatoDesk')
@@ -359,7 +372,15 @@ if (!app.requestSingleInstanceLock()) {
   app.quit()
 } else {
   if (process.platform === 'win32') app.setAppUserModelId('com.potatodesk.app')
-  Menu.setApplicationMenu(null)
+  if (isMac) {
+    // 작업 표시줄에 뜨지 않는 Windows 판(skipTaskbar)처럼, Dock 과 ⌘Tab 에 나타나지 않는다. 감자와 메뉴 막대 아이콘으로 쓴다.
+    app.dock?.hide()
+    // macOS 의 편집 단축키(⌘C · ⌘V · ⌘A …)는 앱 메뉴의 항목을 거쳐 동작한다. 메뉴를 아예 없애면 채팅 입력창에
+    // 붙여넣기가 되지 않으므로, 화면에는 보이지 않는(Dock 을 숨긴 앱은 메뉴 막대를 차지하지 않는다) 최소한의 메뉴를 둔다.
+    Menu.setApplicationMenu(Menu.buildFromTemplate([{ label: 'PotatoDesk', submenu: [{ role: 'quit', label: 'PotatoDesk 종료' }] }, { role: 'editMenu' }]))
+  } else {
+    Menu.setApplicationMenu(null)
+  }
 
   void app.whenReady().then(() => {
     lockDownNetwork()

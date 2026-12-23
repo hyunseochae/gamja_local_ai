@@ -16,6 +16,7 @@ import {
 } from 'lucide-react'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { POTATO_HEADROOM, POTATO_SIDE_MARGIN, type OverlayLayout, type PotatoSize } from '@shared/layout'
+import { deviceName } from '@shared/platform'
 import { folderName } from '@shared/toolLabels'
 import type { Bootstrap, Health, Season } from '@shared/types'
 import type { AgentController, ChatItem } from '../hooks/useAgent'
@@ -333,12 +334,14 @@ export function ChatPopup({
     void agent.send(text)
   }
 
+  /** 이 컴퓨터를 부르는 이름 ("PC" · "Mac") */
+  const device = deviceName(bootstrap?.platform ?? '')
   const ollama = health?.ollama
   const ready = ollama?.ok === true && ollama.modelAvailable
   const statusText = !health
     ? '연결 확인하는 중'
     : ready
-      ? `${ollama?.model} · 이 PC 안에서만 동작`
+      ? `${ollama?.model} · 이 ${device} 안에서만 동작`
       : !ollama?.ok
         ? 'Ollama 연결 안 됨'
         : '모델 준비 안 됨'
@@ -461,7 +464,7 @@ export function ChatPopup({
           </div>
           <div className="mt-[7px] flex items-center justify-center gap-1 text-[10.5px] leading-none text-ink-3">
             <Lock size={9.5} strokeWidth={2.4} />
-            대화와 파일은 이 PC 밖으로 나가지 않아요
+            대화와 파일은 이 {device} 밖으로 나가지 않아요
           </div>
         </div>
       </section>

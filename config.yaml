@@ -11,6 +11,7 @@ llm:
   # Tool Calling 지원 모델. 그래픽 메모리(VRAM)에 전부 올라가는 크기를 고르세요.
   # - qwen2.5:7b  (4.7GB): VRAM 8GB 에서 100% GPU, 초당 약 45토큰
   # - qwen2.5:14b (9.0GB): VRAM 12GB 이상 권장. 8GB 에서는 절반이 CPU 로 돌아 초당 약 6토큰
+  # - Apple Silicon Mac: 메모리 16GB(M2)에서 qwen2.5:7b 가 100% GPU, 초당 약 19토큰
   model: "qwen2.5:7b"
   temperature: 0.2
   maxToolIterations: 10
@@ -62,6 +63,16 @@ security:
     - "shutdown"
     - "Stop-Computer"
     - "Restart-Computer"
+    # macOS
+    - "diskutil"
+    - "newfs_apfs"
+    - "newfs_hfs"
+    - "newfs_exfat"
+    - "newfs_msdos"
+    - "reboot"
+    - "halt"
+    - "defaults delete"
+    - "osascript" # AppleScript 는 Finder·시스템을 조종해 허용 폴더 밖의 파일도 건드릴 수 있습니다
 
 mcpServers:
   filesystem:

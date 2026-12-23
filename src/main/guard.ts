@@ -10,10 +10,15 @@
  * Electron 에 의존하지 않는 순수 Node 코드라 vitest 로 단위 테스트한다. (tests/guard.test.ts)
  * 이 파일을 고치면 반드시 테스트를 돌려 보안 회귀가 없는지 확인할 것.
  */
+import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { deviceName } from '@shared/platform'
+
+/** 차단 이유에 쓰는 이 컴퓨터의 이름 ("PC" · "Mac") */
+const DEVICE = deviceName(process.platform)
 
 export class GuardError extends Error {
   constructor(message: string) {
@@ -130,6 +135,7 @@ function readDanglingLink(candidate: string): string | null {
  *
  * Windows 의 네트워크·장치 경로(`\\서버\공유`, `\\?\…`)는 파일시스템을 건드리기 전에 거부한다.
  * 실경로를 확인하는 것만으로도 그 서버에 접속하게 되어(로그인 정보까지 건네며) 로컬 전용 원칙이 깨지기 때문이다.
+ * macOS 에서는 네트워크 볼륨이 붙어 있는 자리(`/Volumes/공유` 등) 아래의 경로가 여기에 해당한다.
  * 허용 폴더 자체가 네트워크 공유에 있는 경우만 예외로, networkRoots(허용 폴더들) 안의 경로는 받는다.
  */
 export function resolveSafePath(
@@ -143,10 +149,63 @@ export function resolveSafePath(
   const expanded = expandHome(input.trim(), home)
   assertPlainPath(expanded)
   const absolute = path.resolve(baseDir, expanded)
-  if (process.platform === 'win32' && absolute.startsWith('\\\\') && !networkRoots.some((root) => isInside(absolute, root))) {
+  const offThisDevice = process.platform === 'win32' ? absolute.startsWith('\\\\') : isOnNonLocalVolume(absolute)
+  if (offThisDevice && !networkRoots.some((root) => isInside(absolute, root))) {
     throw new GuardError(`네트워크·장치 경로는 사용할 수 없습니다: ${input.trim()}`)
   }
   return realpathOfExistingPrefix(absolute)
+}
+
+// ───────────────────────────── 이 컴퓨터의 디스크인가 (macOS) ─────────────────────────────
+
+/**
+ * `mount` 의 출력에서 이 Mac 의 디스크가 아닌 볼륨이 붙어 있는 자리를 골라낸다.
+ * `mount` 는 볼륨마다 "장치 on 자리 (종류, local, …)" 한 줄을 내고, 이 Mac 의 디스크에만 local 이 붙는다.
+ * 네트워크 공유(smbfs · nfs · afpfs · webdav)와 자동 마운트(autofs), FUSE 볼륨에는 붙지 않는다.
+ * 루트(/)가 보이지 않으면 출력을 믿을 수 없다고 보고 null 을 돌려준다.
+ */
+export function parseNonLocalMounts(mountOutput: string): string[] | null {
+  const nonLocal: string[] = []
+  let sawRoot = false
+  for (const line of mountOutput.split('\n')) {
+    const match = /^.+? on (\/.*) \(([^()]*)\)$/.exec(line.trimEnd())
+    if (!match) continue
+    const point = match[1]
+    if (point === '/') sawRoot = true
+    if (!match[2].split(',').some((flag) => flag.trim() === 'local')) nonLocal.push(point)
+  }
+  return sawRoot ? nonLocal : null
+}
+
+/** 볼륨 목록을 다시 읽는 간격(ms). 공유 폴더를 새로 붙이면 이 시간 안에 알아챈다 */
+const VOLUME_CACHE_MS = 5000
+
+/** 이 컴퓨터에 붙어 있는 볼륨 목록. 테스트에서 바꿔 끼울 수 있게 묶어 둔다 */
+export const hostVolumes = {
+  /** `mount` 의 출력을 읽는다 */
+  read: (): string => execFileSync('/sbin/mount', { encoding: 'utf8', timeout: 3000, stdio: ['ignore', 'pipe', 'ignore'] }),
+  cache: null as { at: number; nonLocal: string[] | null } | null
+}
+
+/** 이 Mac 의 디스크가 아닌 볼륨의 자리들. 알아낼 수 없으면 null. macOS 가 아니면 빈 목록 */
+function nonLocalMounts(): string[] | null {
+  if (process.platform !== 'darwin') return []
+  const now = Date.now()
+  const cached = hostVolumes.cache
+  if (cached && now >= cached.at && now - cached.at < VOLUME_CACHE_MS) return cached.nonLocal
+  let nonLocal: string[] | null
+  try {
+    nonLocal = parseNonLocalMounts(hostVolumes.read())
+  } catch {
+    nonLocal = null
+  }
+  hostVolumes.cache = { at: now, nonLocal }
+  return nonLocal
+}
+
+/** macOS: 네트워크 볼륨처럼 이 Mac 밖에 있는 볼륨 아래의 경로인가 (볼륨 목록을 알 수 없으면 false — 그때는 읽기 범위 검사가 막는다) */
+function isOnNonLocalVolume(target: string): boolean {
+  return (nonLocalMounts() ?? []).some((point) => isInside(target, point))
 }
 
 /** 정책에 적힌 폴더들 — 네트워크 공유에 있더라도 믿는 경로 */
@@ -154,9 +213,15 @@ function trustedRoots(policy: GuardPolicy): string[] {
   return [...policy.allowedDirectories, ...(policy.outputDirectories ?? [])]
 }
 
-/** child 가 parent 자신이거나 그 안에 있는가 (Windows 에서는 대소문자 무시) */
+/**
+ * macOS 의 파일시스템(APFS · HFS+)은 한글을 자모로 풀어 쓴 이름(NFD)과 완성형(NFC)을 같은 이름으로 본다.
+ * 디스크에는 어느 쪽으로든 적혀 있을 수 있으므로, 경로를 견줄 때는 한쪽(NFC)으로 맞춘다.
+ */
+const comparable = (value: string): string => (process.platform === 'darwin' ? value.normalize('NFC') : value)
+
+/** child 가 parent 자신이거나 그 안에 있는가 (Windows 에서는 대소문자 무시, macOS 에서는 한글 자모 분리 무시) */
 export function isInside(child: string, parent: string): boolean {
-  const relative = path.relative(parent, child)
+  const relative = path.relative(comparable(parent), comparable(child))
   if (relative === '') return true
   if (relative === '..' || relative.startsWith('..' + path.sep)) return false
   return !path.isAbsolute(relative)
@@ -205,8 +270,24 @@ export const DEFAULT_READ_BLOCKED: readonly string[] = [
   '~/AppData/Local/BraveSoftware',
   '~/AppData/Local/Naver/Naver Whale/User Data',
   '~/AppData/Roaming/Mozilla/Firefox/Profiles',
+  // macOS: 키체인 · 비밀번호 관리자
   '~/Library/Keychains',
+  '/Library/Keychains',
+  '~/Library/Application Support/1Password',
+  '~/Library/Group Containers/2BUA8C4S2C.com.1password',
+  // macOS: 브라우저 프로필 (저장된 비밀번호 · 로그인 쿠키)
+  '~/Library/Safari',
+  '~/Library/Cookies',
+  '~/Library/Containers/com.apple.Safari',
   '~/Library/Application Support/Google/Chrome',
+  '~/Library/Application Support/Microsoft Edge',
+  '~/Library/Application Support/BraveSoftware',
+  '~/Library/Application Support/Naver/Whale',
+  '~/Library/Application Support/Firefox',
+  '~/Library/Application Support/Arc',
+  '~/Library/Application Support/Chromium',
+  '~/Library/Application Support/Vivaldi',
+  '~/Library/Application Support/com.operasoftware.Opera',
   '~/.mozilla',
   '~/.config/google-chrome',
   // 유닉스의 장치 · 커널 가상 파일
@@ -240,9 +321,24 @@ export function outputDirectoriesOf(policy: GuardPolicy): string[] {
  * 이 PC 의 디스크에 있는 경로인가.
  * Windows 의 UNC(\\서버\공유)·장치 경로는 PC 밖의 서버에 접속하게 되므로(로컬 전용 원칙, 자격 증명 노출) 로컬로 보지 않는다.
  * 네트워크 드라이브(Z: 등)도 실경로가 UNC 로 풀리므로 여기서 걸러진다.
+ * macOS 에서는 네트워크 볼륨(/Volumes/공유 등) 아래의 경로를 로컬로 보지 않는다. 링크를 타고 그리로 들어가는 경로도
+ * 실경로로 판정하므로 걸러진다. 볼륨 목록을 읽지 못하면 로컬인지 확인할 수 없으므로 로컬이 아니라고 본다.
  */
 function isLocalDiskPath(resolved: string): boolean {
-  return process.platform !== 'win32' || /^[a-zA-Z]:\\/.test(resolved)
+  if (process.platform === 'win32') return /^[a-zA-Z]:\\/.test(resolved)
+  if (process.platform !== 'darwin') return true
+  const nonLocal = nonLocalMounts()
+  return nonLocal !== null && !nonLocal.some((point) => isInside(resolved, point))
+}
+
+/**
+ * 읽지 않는 곳(blocked) 안의 경로인가.
+ * macOS 의 기본 파일시스템은 대소문자를 가리지 않아 ~/.SSH 도 ~/.ssh 와 같은 폴더다.
+ * 실경로는 디스크에 적힌 대소문자로 풀리지만, 차단 목록을 읽을 때 아직 없던 폴더는 적힌 그대로 남아 있으므로
+ * 막는 쪽은 대소문자를 가리지 않고 견준다.
+ */
+function isReadBlocked(resolved: string, blocked: string): boolean {
+  return process.platform === 'darwin' ? isInside(resolved.toLowerCase(), blocked.toLowerCase()) : isInside(resolved, blocked)
 }
 
 /**
@@ -257,8 +353,8 @@ export function checkPathScope(resolved: string, role: PathRole, policy: GuardPo
   if (role === 'read') {
     if (isPathAllowed(resolved, manage) || isPathAllowed(resolved, create)) return null
     if (!policy.readEverywhere) return outside
-    if (!isLocalDiskPath(resolved)) return `이 PC 밖(네트워크·장치)의 경로는 읽을 수 없습니다: ${shown}`
-    if ((policy.readBlocked ?? []).some((blocked) => isInside(resolved, blocked))) {
+    if (!isLocalDiskPath(resolved)) return `이 ${DEVICE} 밖(네트워크·장치)의 경로는 읽을 수 없습니다: ${shown}`
+    if ((policy.readBlocked ?? []).some((blocked) => isReadBlocked(resolved, blocked))) {
       return `비밀번호나 인증 정보가 보관된 곳이라 읽지 않습니다: ${shown}`
     }
     return null
@@ -467,15 +563,36 @@ export function findBlockedCommand(command: string, blockedCommands: string[]): 
 
 /** 값이 허용 폴더 밖일 수 있는 위치 환경 변수 */
 const LOCATION_VARIABLES =
-  /(\$env:|\$\{?|%)(home|homepath|homedrive|userprofile|appdata|localappdata|programdata|programfiles|systemroot|systemdrive|windir|temp|tmp|public|onedrive|allusersprofile)\b/i
+  /(\$env:|\$\{?|%)(home|homepath|homedrive|userprofile|appdata|localappdata|programdata|programfiles|systemroot|systemdrive|windir|temp|tmp|tmpdir|oldpwd|public|onedrive|allusersprofile)\b/i
+
+/** sh 가 다른 폴더로 펴는 물결표: `~이름`(그 사용자의 홈) · `~+` · `~-`(현재 · 직전 폴더). `~/…` 는 expandHome 이 맡는다 */
+function isTildeExpansion(word: string): boolean {
+  return process.platform !== 'win32' && /^~[^\\/]/.test(word)
+}
 
 function shellPathCandidate(word: string): boolean {
   if (/(^|[\\/])\.\.([\\/]|$)/.test(word)) return true
   if (/^~([\\/]|$)/.test(word)) return true
+  if (isTildeExpansion(word)) return true
   if (/^[a-zA-Z]:([\\/]|$)/.test(word)) return true
   if (/^\\/.test(word)) return true
   if (process.platform === 'win32') return word === '/' || /^\/[^\\/]*[\\/]/.test(word) // `/s` 같은 스위치는 제외
   return word.startsWith('/')
+}
+
+/**
+ * sh 에서 작업 폴더를 허용 폴더 밖으로 옮기는 cd 인가. 그렇다면 이유에 적을 표기를 돌려준다.
+ * 대상 없는 `cd` 는 홈 폴더로, `cd -` 는 직전 폴더($OLDPWD)로 가고, 대상이 변수면 어디로 갈지 알 수 없다.
+ * (PowerShell 의 대상 없는 cd 는 제자리라서 Windows 에서는 보지 않는다)
+ */
+function escapingCd(segment: ShellWord[]): string | null {
+  if (process.platform === 'win32') return null
+  const words = segment.map((word) => word.text)
+  while (words[0] === 'builtin' || words[0] === 'command') words.shift()
+  if (words.length === 0 || commandName(words[0]) !== 'cd') return null
+  const target = words.slice(1).find((word) => !/^-[LPe@]+$/.test(word) && word !== '--')
+  if (target === undefined) return 'cd'
+  return target === '-' || /[$`]/.test(target) ? `cd ${target}` : null
 }
 
 /**
@@ -491,6 +608,11 @@ export function findEscapingPaths(command: string, cwd: string, allowedDirectori
     // `--output=../x`, `of=/dev/sda` 처럼 값에 붙어 있는 경로도 본다.
     const value = text.includes('=') && !shellPathCandidate(text) ? text.slice(text.indexOf('=') + 1) : text
     if (!shellPathCandidate(value)) return
+    // 어느 폴더로 펴질지는 셸만 안다 (path.resolve 로는 작업 폴더 안의 이름처럼 보인다)
+    if (isTildeExpansion(value)) {
+      escaping.push(text)
+      return
+    }
     try {
       const resolved = resolveSafePath(value.replace(/[*?]+.*$/, ''), cwd, home, allowedDirectories)
       if (!isPathAllowed(resolved, allowedDirectories)) escaping.push(text)
@@ -500,6 +622,8 @@ export function findEscapingPaths(command: string, cwd: string, allowedDirectori
   }
 
   for (const segment of parseCommand(command)) {
+    const cd = escapingCd(segment)
+    if (cd !== null) escaping.push(cd)
     for (const word of segment) {
       if (word.quoted && /\s/.test(word.text) && !shellPathCandidate(word.text)) {
         word.text.split(/\s+/).filter(Boolean).forEach(inspect)
@@ -547,15 +671,15 @@ function evaluateShell(call: ToolCall, policy: GuardPolicy, home: string): Guard
 /** 한 번의 정리에서 옮길 수 있는 파일 수 */
 export const ORGANIZE_LIMIT = 500
 const ORGANIZE_MAX_RULES = 40
-/** 정리 대상에서 빼는 시스템 파일 */
-const ORGANIZE_SKIPPED = new Set(['desktop.ini', 'thumbs.db'])
+/** 정리 대상에서 빼는 시스템 파일 (Windows 의 desktop.ini · thumbs.db, macOS 의 .DS_Store · .localized) */
+const ORGANIZE_SKIPPED = new Set(['desktop.ini', 'thumbs.db', '.ds_store', '.localized'])
 
 /** 규칙을 주지 않았을 때의 기본 분류: "종류별로 정리해줘" 한마디로 빠짐없이 나뉘도록 흔한 확장자를 미리 묶어 둔다. */
 export const DEFAULT_ORGANIZE_RULES: readonly { folder: string; pattern: string }[] = [
   { folder: '사진', pattern: 'jpg, jpeg, png, gif, bmp, webp, heic, heif, svg, tif, tiff, ico, psd, raw' },
   { folder: '동영상', pattern: 'mp4, mkv, avi, mov, wmv, webm, flv, m4v' },
   { folder: '음악', pattern: 'mp3, wav, flac, m4a, aac, ogg, wma' },
-  { folder: '문서', pattern: 'pdf, doc, docx, hwp, hwpx, xls, xlsx, ppt, pptx, txt, md, csv, rtf, odt, ods, odp, epub, json, xml' },
+  { folder: '문서', pattern: 'pdf, doc, docx, hwp, hwpx, xls, xlsx, ppt, pptx, pages, numbers, key, txt, md, csv, rtf, odt, ods, odp, epub, json, xml' },
   { folder: '압축 파일', pattern: 'zip, 7z, rar, tar, gz, tgz, bz2, xz, alz, egg' },
   { folder: '설치 파일', pattern: 'exe, msi, msix, apk, dmg, pkg, iso, deb, rpm' }
 ]
@@ -595,9 +719,14 @@ function parseOrganizePatterns(raw: unknown): string[] {
   })
 }
 
-function organizePatternToRegExp(pattern: string): RegExp {
-  const source = pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.')
-  return new RegExp(`^${source}$`, 'i')
+/**
+ * 패턴 → 파일 이름 판별식. 이름은 완성형(NFC)으로 맞춰서 견준다:
+ * macOS 에서 만든 파일은 한글 이름이 자모로 풀려(NFD) 있어서, 그대로는 모델이 준 "보고서*" 같은 패턴에 맞지 않는다.
+ */
+function organizePatternToMatcher(pattern: string): (name: string) => boolean {
+  const source = pattern.normalize('NFC').replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.')
+  const expression = new RegExp(`^${source}$`, 'i')
+  return (name) => expression.test(name.normalize('NFC'))
 }
 
 /**
@@ -633,7 +762,7 @@ function evaluateOrganize(call: ToolCall, policy: GuardPolicy, home: string): Gu
         throw new GuardError(`허용된 폴더 밖으로는 옮길 수 없습니다: ${String(folderInput)}`)
       }
       const patterns = parseOrganizePatterns(rule.pattern ?? rule.patterns ?? rule.extensions ?? rule.extension)
-      return { folder, patterns, matchers: patterns.map(organizePatternToRegExp), count: 0 }
+      return { folder, patterns, matchers: patterns.map(organizePatternToMatcher), count: 0 }
     })
 
     let entries: fs.Dirent[]
@@ -646,7 +775,7 @@ function evaluateOrganize(call: ToolCall, policy: GuardPolicy, home: string): Gu
     const plan: OrganizePlan = { path: dir, rules: [], moves: [], unmatched: 0, unmatchedSamples: [], deferred: 0 }
     for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
       if (!entry.isFile() || ORGANIZE_SKIPPED.has(entry.name.toLowerCase())) continue
-      const rule = rules.find((candidate) => candidate.matchers.some((matcher) => matcher.test(entry.name)))
+      const rule = rules.find((candidate) => candidate.matchers.some((matches) => matches(entry.name)))
       if (!rule) {
         plan.unmatched++
         if (plan.unmatchedSamples.length < 8) plan.unmatchedSamples.push(entry.name)

@@ -206,5 +206,15 @@ mcpServers:
   * 시스템 프롬프트에는 "할 수 없는 일"을 떠올리게 하는 낱말(인터넷, 차단 표기)을 넣지 않는다. 7B 모델이 그 낱말을 따라 하며 "인터넷에서 받은 파일" 같은 멀쩡한 요청을 스스로 "[차단됨]"이라며 거절했다. 거절·차단 때의 지침은 그 도구 결과에 직접 붙인다.
 * **모델 크기와 속도**
   * 모델은 그래픽 메모리(VRAM)에 전부 올라가는 크기를 써야 한다. VRAM 8GB(RTX 5060 Laptop) 실측: `qwen2.5:14b` 는 43% 가 CPU 로 밀려 초당 약 6토큰, `qwen2.5:7b` 는 100% GPU 로 초당 약 45토큰. 그래서 `config.yaml` 은 `qwen2.5:7b` 를 쓴다 (VRAM 12GB 이상이면 14b).
+  * Apple Silicon(M2, 메모리 16GB) 실측: `qwen2.5:7b` 는 100% GPU 로 초당 약 19토큰.
   * 모델에 매번 보내는 도구 목록을 줄이기 위해 MCP 도구의 긴 영문 설명은 짧은 한국어 설명으로 바꾸고(`tools.ts` 의 `CONCISE_DESCRIPTIONS`), 입력 스키마에서 모델에 필요 없는 키를 뺀다(`slimSchema`). 가드와 실행에는 원래 스키마·인자가 그대로 쓰인다.
-
+* **macOS 지원 (§4·§5 에 추가)**
+  * 창: `type: 'panel'` + `acceptFirstMouse: true` 로 만들고, `setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true, skipTransformProcessType: true })` 로 모든 데스크탑과 전체 화면 앱 위에 띄운다. 패널은 눌러도 쓰던 앱을 비활성화하지 않으므로, 채팅을 닫을 때의 `blur()` 가 Windows 와 같이 키보드를 그 앱으로 돌려준다. (`focus()` 뒤에도 맨 앞 앱이 그대로이고 `blur()` 뒤에 창이 계속 보이는 것을 확인했다)
+  * Dock 아이콘은 숨긴다(`app.dock.hide()`, Windows 의 `skipTaskbar` 에 해당). 트레이 아이콘은 메뉴 막대에 18pt(@2x) 크기로 올린다.
+  * 앱 메뉴는 없애지 않고 종료와 편집 항목만 남긴다. macOS 의 ⌘C·⌘V·⌘A 는 편집 메뉴 항목을 통해서만 동작한다.
+  * 한글 이름: APFS 는 이름을 받은 형태 그대로 저장해서, 같은 글자가 자모가 풀린 형태(NFD)로 들어 있기도 한다. 가드의 경로 비교(`isInside`)와 이름 찾기(`search_files`, `organize_files` 의 패턴)는 NFC 로 맞춰 비교하고, 모델과 화면에 가는 도구 결과·승인 카드도 NFC 로 바꾼다. 실제로 파일을 여는 경로는 `realpath` 가 돌려준 디스크의 형태를 그대로 쓴다.
+  * 네트워크 볼륨: macOS 에서는 공유 폴더가 `/Volumes/…` 같은 평범한 경로로 보인다. `/sbin/mount` 표에서 `local` 표시가 없는 볼륨 아래의 경로는 네트워크 경로로 보고 실경로 확인 전에 거부한다(`guard.ts` 의 `parseNonLocalMounts`·`isOnNonLocalVolume`, 5초 캐시). 표를 읽지 못하면 "이 Mac 전체 읽기"를 막는다. `allowedDirectories` 에 직접 적은 네트워크 폴더는 Windows 와 같이 예외다.
+  * 읽기 차단 목록에 키체인(`~/Library/Keychains`), Safari·쿠키, 브라우저 프로필(`~/Library/Application Support/…`), 1Password 를 더했다. macOS 의 기본 볼륨은 대소문자를 가리지 않으므로 차단 목록은 대소문자를 무시하고 비교한다.
+  * 셸(`sh`): `cd`(인자 없음)·`cd -`·`cd $VAR`, `~user`·`~+`·`~-`, `$TMPDIR`·`$OLDPWD` 는 작업 폴더 밖으로 나가는 표현으로 보고 막는다. `blockedCommands` 에 `diskutil`·`newfs_*`·`reboot`·`halt`·`defaults delete`·`osascript` 를 더했다. 멈출 때는 프로세스 그룹째 끝낸다(`detached` + `kill(-pid)`).
+  * 사용자에게 보이는 말의 "이 PC" 는 macOS 에서 "이 Mac" 으로 바꾼다(`src/shared/platform.ts` 의 `deviceName`).
+  * 폴더 목록·정리에서 `.DS_Store`·`.localized` 는 빼고, 이름 찾기는 `/System`·`/Library`·`~/Library`·`/Volumes` 와 `.app` 같은 패키지 안으로 들어가지 않는다.

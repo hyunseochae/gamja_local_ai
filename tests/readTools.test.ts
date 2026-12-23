@@ -76,6 +76,9 @@ describe('이름으로 찾기 (search_files)', () => {
     expect(nameMatcher('회의')('3월 회의록.docx')).toBe(true)
     expect(nameMatcher('보고서*')('분기 보고서.pdf')).toBe(false)
     expect(nameMatcher('a.b')('axb')).toBe(false)
+    // macOS 에서 만든 파일은 한글 이름이 자모로 풀려(NFD) 있다
+    expect(nameMatcher('회의')('3월 회의록.docx'.normalize('NFD'))).toBe(true)
+    expect(nameMatcher('회의*'.normalize('NFD'))('회의록.docx')).toBe(true)
   })
 
   it('하위 폴더까지 찾되, 무거운 폴더·숨김 폴더·읽으면 안 되는 곳은 들어가지 않는다', async () => {
@@ -94,6 +97,26 @@ describe('이름으로 찾기 (search_files)', () => {
     expect(result.text).not.toContain('readme.pdf')
     expect(result.text).not.toContain('x.pdf')
     expect(result.text).not.toContain('key.pdf')
+  })
+
+  it('macOS: 앱 데이터(~/Library)와 꾸러미(.app) 안으로는 내려가지 않는다', async () => {
+    file('Documents/report.pdf')
+    file('Library/Caches/cache.pdf')
+    file('Apps/Preview.app/Contents/Resources/help.pdf')
+    file('Windows/notes.pdf') // macOS 에서는 평범한 폴더 이름이다
+    const mac = await searchFiles(dir, '*.pdf', { now, canRead: () => true, platform: 'darwin', home: dir })
+    expect(mac.text).toContain('2개 찾음')
+    expect(mac.text).toContain(path.join(dir, 'Documents', 'report.pdf'))
+    expect(mac.text).toContain(path.join(dir, 'Windows', 'notes.pdf'))
+    // 꾸러미 자체는 이름으로 찾을 수 있고, 직접 지정한 폴더 안은 찾는다
+    const app = await searchFiles(dir, 'Preview', { now, canRead: () => true, platform: 'darwin', home: dir })
+    expect(app.text).toContain(`[DIR] ${path.join(dir, 'Apps', 'Preview.app')}`)
+    const library = await searchFiles(path.join(dir, 'Library'), '*.pdf', { now, canRead: () => true, platform: 'darwin', home: dir })
+    expect(library.text).toContain('cache.pdf')
+    // Windows 에서는 Windows 폴더를 건너뛰고, Library 는 평범한 폴더다
+    const win = await searchFiles(dir, '*.pdf', { now, canRead: () => true, platform: 'win32', home: dir })
+    expect(win.text).not.toContain('notes.pdf')
+    expect(win.text).toContain('cache.pdf')
   })
 
   it('폴더 이름도 찾고, 많으면 정해진 개수만 보여 준다', async () => {

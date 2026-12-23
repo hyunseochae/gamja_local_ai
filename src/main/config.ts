@@ -28,7 +28,18 @@ export const DEFAULT_BLOCKED_COMMANDS = [
   'reg delete',
   'shutdown',
   'Stop-Computer',
-  'Restart-Computer'
+  'Restart-Computer',
+  // macOS: 디스크 지우기·포맷, 끄기·재시동, 설정 지우기
+  'diskutil',
+  'newfs_apfs',
+  'newfs_hfs',
+  'newfs_exfat',
+  'newfs_msdos',
+  'reboot',
+  'halt',
+  'defaults delete',
+  // AppleScript 는 Finder·시스템을 조종해 허용 폴더 밖의 파일도 건드릴 수 있다
+  'osascript'
 ]
 
 /** `${allowedDirectories}` — MCP 서버 인자에서 허용 폴더 목록으로 치환되는 자리표시자 */

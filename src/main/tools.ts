@@ -37,6 +37,8 @@ interface BuiltinTool extends ToolDefinition {
 
 export interface BuiltinDependencies {
   platform: NodeJS.Platform
+  /** 홈 폴더. 파일을 찾을 때 그 안의 앱 데이터 폴더(macOS 의 ~/Library)를 건너뛰는 데 쓴다 */
+  home?: string
   /** 파일을 옮기고 지울 수 있는 폴더 */
   allowedDirectories: readonly string[]
   /** 새 파일을 만들 수 있는 폴더. 없으면 allowedDirectories 와 같다 */
@@ -101,7 +103,8 @@ export function slimSchema(schema: unknown): unknown {
 
 /** 한 번에 보여 주는 항목 수. 폴더가 아무리 커도 모델이 읽고 답하는 양이 일정하도록 묶어 둔다. */
 export const LIST_LIMIT = 40
-const LIST_SKIPPED = new Set(['desktop.ini', 'thumbs.db'])
+/** 목록에서 빼는 시스템 파일 (Windows 의 desktop.ini · thumbs.db, macOS 의 .DS_Store · .localized) */
+const LIST_SKIPPED = new Set(['desktop.ini', 'thumbs.db', '.ds_store', '.localized'])
 
 /**
  * 폴더 바로 아래 항목을 최신순으로 보여 준다. (MCP 서버의 list_directory 를 대신한다)
@@ -252,7 +255,9 @@ function killTree(pid: number | undefined, platform: NodeJS.Platform): void {
   if (pid === undefined) return
   try {
     if (platform === 'win32') spawn('taskkill', ['/pid', String(pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' })
-    else process.kill(pid, 'SIGKILL')
+    // 셸을 프로세스 그룹의 우두머리로 띄웠으므로(detached) 음수 pid 로 그 그룹 전체를 끝낸다.
+    // 셸만 끝내면 파이프라인의 자식들이 살아남아 출력 파이프를 붙들고, 시간 초과가 끝나지 않는다.
+    else process.kill(-pid, 'SIGKILL')
   } catch {
     // 이미 끝난 프로세스
   }
@@ -280,7 +285,7 @@ export function runShell(command: string, cwd: string, platform: NodeJS.Platform
     let stderr = ''
     let settled = false
     let timedOut = false
-    const child = spawn(file, args, { cwd, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
+    const child = spawn(file, args, { cwd, windowsHide: true, detached: platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'] })
 
     const finish = (result: ToolResult): void => {
       if (settled) return
@@ -354,7 +359,7 @@ export function createBuiltinTools(deps: BuiltinDependencies): BuiltinTool[] {
         required: ['path', 'pattern']
       },
       run(args) {
-        return searchFiles(String(args.path ?? ''), String(args.pattern ?? '*'), { canRead, now: now() })
+        return searchFiles(String(args.path ?? ''), String(args.pattern ?? '*'), { canRead, now: now(), platform: deps.platform, home: deps.home })
       }
     },
     {
@@ -496,7 +501,8 @@ export class ToolRegistry implements ToolRuntime {
   constructor(
     private readonly guard: Guard,
     private readonly mcp: McpManager,
-    builtins: BuiltinTool[]
+    builtins: BuiltinTool[],
+    private readonly platform: NodeJS.Platform = process.platform
   ) {
     this.builtins = new Map(builtins.map((tool) => [tool.name, tool]))
   }
@@ -525,12 +531,20 @@ export class ToolRegistry implements ToolRuntime {
     return this.builtins.get(name)?.traits ?? this.mcp.getTool(name)?.traits
   }
 
+  /**
+   * 티켓에 담긴 인자 그대로 도구를 실행한다.
+   *
+   * macOS 에서는 결과 글을 완성형(NFC)으로 바꿔서 돌려준다. macOS 는 한글 파일 이름을 자모로 풀어서(NFD)
+   * 저장하는 일이 흔한데, 그대로 주면 모델이 글자를 제대로 읽지 못하고 사용자에게 옮겨 말할 때도 깨진다.
+   * macOS 의 파일시스템은 두 표기를 같은 이름으로 보므로 모델이 완성형으로 되돌려 준 경로도 같은 파일을 가리킨다.
+   * (Windows · Linux 의 파일시스템은 두 표기를 다른 이름으로 보므로 거기서는 바꾸지 않는다)
+   */
   async execute(ticket: GuardTicket, signal: AbortSignal): Promise<ToolResult> {
     if (!this.guard.redeem(ticket)) {
       throw new Error('가드를 통과하지 않은 도구 호출은 실행할 수 없습니다')
     }
     const builtin = this.builtins.get(ticket.tool)
-    if (builtin) return builtin.run(ticket.args, signal)
-    return this.mcp.callTool(ticket.tool, { ...ticket.args }, signal)
+    const result = await (builtin ? builtin.run(ticket.args, signal) : this.mcp.callTool(ticket.tool, { ...ticket.args }, signal))
+    return this.platform === 'darwin' ? { ...result, text: result.text.normalize('NFC') } : result
   }
 }

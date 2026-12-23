@@ -2,7 +2,9 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { CONCISE_DESCRIPTIONS, listDirectory, parseDays, slimSchema } from '../src/main/tools'
+import { Guard, normalizeAllowedDirectories } from '../src/main/guard'
+import type { McpManager } from '../src/main/mcpManager'
+import { CONCISE_DESCRIPTIONS, createBuiltinTools, listDirectory, parseDays, runShell, slimSchema, ToolRegistry } from '../src/main/tools'
 
 describe('모델에게 보내는 도구 정의 줄이기', () => {
   const serverSchema = {
@@ -111,6 +113,8 @@ describe('폴더 살펴보기 (내장 list_directory)', () => {
     for (let i = 0; i < 70; i++) touch(`doc-${String(i).padStart(2, '0')}.pdf`, null)
     for (let i = 0; i < 5; i++) touch(`pic-${i}.JPG`, null)
     touch('desktop.ini', null)
+    touch('.DS_Store', null)
+    touch('.localized', null, '')
 
     const result = await listDirectory(dir, null, now)
     expect(result.text).toContain('전체: 파일 75개, 폴더 0개')
@@ -118,6 +122,8 @@ describe('폴더 살펴보기 (내장 list_directory)', () => {
     expect(result.text.match(/\[FILE\]/g)).toHaveLength(40)
     expect(result.text).toContain('더 오래된 35개는 생략했습니다')
     expect(result.text).not.toContain('desktop.ini')
+    expect(result.text).not.toContain('.DS_Store')
+    expect(result.text).not.toContain('.localized')
   })
 
   it('없는 폴더는 오류로 돌려준다', async () => {
@@ -133,5 +139,82 @@ describe('폴더 살펴보기 (내장 list_directory)', () => {
     expect(parseDays(-3)).toBeNull()
     expect(parseDays(undefined)).toBeNull()
     expect(parseDays('오늘')).toBeNull()
+  })
+})
+
+describe.runIf(process.platform !== 'win32')('셸 명령 실행 (run_shell, sh)', () => {
+  let dir: string
+  const alive = (pid: number): boolean => {
+    try {
+      process.kill(pid, 0)
+      return true
+    } catch {
+      return false
+    }
+  }
+  const until = async (condition: () => boolean): Promise<void> => {
+    for (let i = 0; i < 400 && !condition(); i++) await new Promise((resolve) => setTimeout(resolve, 5))
+    expect(condition()).toBe(true)
+  }
+
+  beforeEach(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'potatodesk-shell-'))
+  })
+  afterEach(() => {
+    fs.rmSync(dir, { recursive: true, force: true })
+  })
+
+  it('작업 폴더에서 실행하고 출력과 종료 코드를 돌려준다', async () => {
+    fs.writeFileSync(path.join(dir, '메모.txt'), 'x')
+    const ok = await runShell('ls', dir, process.platform, new AbortController().signal)
+    expect(ok.isError).toBe(false)
+    expect(ok.text.normalize('NFC')).toContain('메모.txt')
+    const failed = await runShell('ls no-such-file', dir, process.platform, new AbortController().signal)
+    expect(failed.isError).toBe(true)
+    expect(failed.text).toContain('종료 코드: ')
+  })
+
+  it('중단하면 셸이 띄운 자식 프로세스까지 함께 끝낸다', async () => {
+    const pidFile = path.join(dir, 'child.pid')
+    const controller = new AbortController()
+    const running = runShell('sleep 30 & echo $! > child.pid; wait', dir, process.platform, controller.signal)
+    await until(() => fs.existsSync(pidFile) && fs.readFileSync(pidFile, 'utf8').trim() !== '')
+    const child = Number(fs.readFileSync(pidFile, 'utf8'))
+    expect(alive(child)).toBe(true)
+    controller.abort()
+    expect((await running).text).toContain('중단')
+    await until(() => !alive(child))
+  })
+})
+
+describe('도구 결과의 한글 표기', () => {
+  let dir: string
+  beforeEach(() => {
+    dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'potatodesk-nfc-')))
+  })
+  afterEach(() => {
+    fs.rmSync(dir, { recursive: true, force: true })
+  })
+
+  it('macOS 에서는 자모로 풀린 파일 이름을 완성형으로 바꿔서 돌려주고, 다른 운영체제에서는 디스크에 적힌 그대로 준다', async () => {
+    const decomposed = '회의메모.txt'.normalize('NFD')
+    const composed = '회의메모.txt'.normalize('NFC')
+    fs.writeFileSync(path.join(dir, decomposed), 'x')
+    // 이 테스트는 디스크가 이름을 적어 준 그대로 돌려줄 때만 뜻이 있다
+    if (!fs.readdirSync(dir).includes(decomposed)) return
+
+    const guard = new Guard({ allowedDirectories: normalizeAllowedDirectories([dir], dir), requireApprovalFor: [], blockedCommands: [] }, dir)
+    const mcp = { start: async () => undefined, listTools: () => [], getTool: () => undefined } as unknown as McpManager
+    const builtins = createBuiltinTools({ platform: process.platform, allowedDirectories: [dir], trash: async () => undefined })
+    const list = async (platform: NodeJS.Platform): Promise<string> => {
+      const authorization = await guard.authorize({ name: 'list_directory', args: { path: dir } }, { readOnly: true, destructive: false }, { onApprovalNeeded: () => undefined })
+      if (authorization.status !== 'allowed') throw new Error('가드를 통과하지 못했습니다')
+      return (await new ToolRegistry(guard, mcp, builtins, platform).execute(authorization.ticket, new AbortController().signal)).text
+    }
+
+    const onMac = await list('darwin')
+    expect(onMac).toContain(`[FILE] ${composed}`)
+    expect(onMac).not.toContain(decomposed)
+    expect(await list('win32')).toContain(`[FILE] ${decomposed}`)
   })
 })

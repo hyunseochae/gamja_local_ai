@@ -7,7 +7,9 @@ const FRIENDLY_FOLDERS: Record<string, string> = {
   documents: '문서',
   pictures: '사진',
   music: '음악',
-  videos: '동영상'
+  videos: '동영상',
+  // macOS 의 동영상 폴더
+  movies: '동영상'
 }
 
 export function baseName(value: string): string {
@@ -41,8 +43,9 @@ function clip(value: string, max: number): string {
   return oneLine.length > max ? oneLine.slice(0, max - 1) + '…' : oneLine
 }
 
+/** 화면에 보여 줄 글로 다듬는다. macOS 에서 자모로 풀려(NFD) 저장된 한글 이름은 완성형으로 모아야 길이를 재고 자를 수 있다 */
 function text(value: unknown, fallback = ''): string {
-  return typeof value === 'string' && value !== '' ? value : fallback
+  return typeof value === 'string' && value !== '' ? value.normalize('NFC') : fallback
 }
 
 export interface ToolDescription {

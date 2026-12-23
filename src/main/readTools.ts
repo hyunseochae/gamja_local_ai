@@ -8,6 +8,7 @@
  * 하위 폴더를 훑는 searchFiles 는 내려갈 때마다 canRead 로 다시 묻는다.
  */
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import { formatDateTime, formatSize, formatWhen } from './fileFormat'
 import type { ToolResult } from './mcpManager'
@@ -97,30 +98,52 @@ export async function readTextFile(file: string, options: { head?: unknown; tail
 export const SEARCH_LIMIT = 40
 const SEARCH_COLLECT_LIMIT = 400
 const SEARCH_BUDGET_MS = 6000
-/** 내려가지 않는 폴더: 훑는 데 오래 걸리고 사용자의 파일이 있을 곳이 아니다 (직접 지정하면 그 안은 찾는다) */
-const SEARCH_SKIPPED = new Set([
-  'node_modules',
-  '$recycle.bin',
-  'system volume information',
-  'windows',
-  'program files',
-  'program files (x86)',
-  'programdata',
-  'appdata',
-  'recovery',
-  '$windows.~bt',
-  '$windows.~ws'
-])
+/**
+ * 내려가지 않는 폴더: 훑는 데 오래 걸리고 사용자의 파일이 있을 곳이 아니다 (직접 지정하면 그 안은 찾는다).
+ * 이름으로 거르는 것은 어디에 있든 건너뛴다.
+ */
+const SEARCH_SKIPPED_NAMES: Partial<Record<NodeJS.Platform, readonly string[]>> = {
+  win32: [
+    '$recycle.bin',
+    'system volume information',
+    'windows',
+    'program files',
+    'program files (x86)',
+    'programdata',
+    'appdata',
+    'recovery',
+    '$windows.~bt',
+    '$windows.~ws'
+  ]
+}
+/** macOS: 시스템 영역 · 앱 · 다른 볼륨. 흔한 이름이라 자리(절대 경로)로 거른다. 여기에 홈 폴더의 Library(앱 데이터)가 더해진다 */
+const MAC_SKIPPED_PATHS = ['/System', '/Library', '/Applications', '/Volumes', '/private', '/usr', '/bin', '/sbin', '/opt', '/cores', '/dev']
+/** macOS: Finder 에서 파일 하나로 보이는 꾸러미 폴더 (앱 · 사진 보관함 등). 이름은 찾되 안으로 내려가지 않는다 */
+const MAC_PACKAGE = /\.(app|framework|bundle|plugin|kext|photoslibrary|musiclibrary|tvlibrary)$/i
 
-/** "*.pdf" · "보고서*" · "회의"(그 글자가 든 이름) · "pdf"(확장자) → 이름 판별식 */
+/** 찾을 때 그 폴더 안으로 내려가도 되는지 판별하는 함수를 만든다. (숨김 폴더 · 시스템 폴더 · 앱 데이터는 내려가지 않는다) */
+function descendFilter(platform: NodeJS.Platform, home: string): (full: string, name: string) => boolean {
+  const names = new Set(['node_modules', ...(SEARCH_SKIPPED_NAMES[platform] ?? [])])
+  const paths = new Set(platform === 'darwin' ? [...MAC_SKIPPED_PATHS, path.join(home, 'Library')] : [])
+  return (full, name) => {
+    if (name.startsWith('.') || names.has(name.toLowerCase())) return false
+    return !(platform === 'darwin' && (paths.has(full) || MAC_PACKAGE.test(name)))
+  }
+}
+
+/**
+ * "*.pdf" · "보고서*" · "회의"(그 글자가 든 이름) · "pdf"(확장자) → 이름 판별식.
+ * 이름은 완성형(NFC)으로 맞춰서 견준다: macOS 에서 만든 파일은 한글 이름이 자모로 풀려(NFD) 있어서
+ * 그대로는 "회의" 같은 패턴에 맞지 않는다.
+ */
 export function nameMatcher(rawPattern: string): (name: string) => boolean {
   // "**/*.pdf" 처럼 경로가 붙어 오면 마지막 부분만 이름 패턴으로 쓴다
-  let pattern = rawPattern.trim().split(/[\\/]/).pop() ?? ''
+  let pattern = rawPattern.normalize('NFC').trim().split(/[\\/]/).pop() ?? ''
   if (pattern === '' || pattern === '**') pattern = '*'
   if (!/[*?]/.test(pattern)) pattern = /^\.[a-z0-9]{1,8}$/i.test(pattern) ? `*${pattern}` : `*${pattern}*`
   const source = pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.')
   const expression = new RegExp(`^${source}$`, 'i')
-  return (name) => expression.test(name)
+  return (name) => expression.test(name.normalize('NFC'))
 }
 
 export interface SearchOptions {
@@ -129,12 +152,17 @@ export interface SearchOptions {
   now: Date
   limit?: number
   budgetMs?: number
+  /** 건너뛸 시스템 폴더를 고르는 기준. 생략하면 지금 실행 중인 운영체제 */
+  platform?: NodeJS.Platform
+  /** 홈 폴더 (macOS 에서 ~/Library 를 건너뛴다). 생략하면 os.homedir() */
+  home?: string
 }
 
 /** root 와 그 하위 폴더에서 이름이 pattern 에 맞는 파일·폴더를 찾는다. 심볼릭 링크는 따라가지 않는다. */
 export async function searchFiles(root: string, pattern: string, options: SearchOptions): Promise<ToolResult> {
   const { canRead, now, limit = SEARCH_LIMIT, budgetMs = SEARCH_BUDGET_MS } = options
   const matches = nameMatcher(pattern)
+  const mayDescend = descendFilter(options.platform ?? process.platform, options.home ?? os.homedir())
   const deadline = Date.now() + budgetMs
   const queue = [root]
   const found: { full: string; isDir: boolean }[] = []
@@ -169,7 +197,7 @@ export async function searchFiles(root: string, pattern: string, options: Search
       const isDir = entry.isDirectory()
       if (!isDir && !entry.isFile()) continue // 링크·장치 등은 건너뛴다
       if (matches(entry.name) && canRead(full)) found.push({ full, isDir })
-      if (isDir && !entry.name.startsWith('.') && !SEARCH_SKIPPED.has(entry.name.toLowerCase()) && canRead(full)) queue.push(full)
+      if (isDir && mayDescend(full, entry.name) && canRead(full)) queue.push(full)
     }
   }
 

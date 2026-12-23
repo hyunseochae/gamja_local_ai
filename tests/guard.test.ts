@@ -1,22 +1,26 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
+import { DEFAULT_BLOCKED_COMMANDS } from '../src/main/config'
 import {
   Guard,
   evaluateToolCall,
   expandHome,
   findBlockedCommand,
   findEscapingPaths,
+  hostVolumes,
   isInside,
   normalizeAllowedDirectories,
   normalizeReadBlocked,
+  parseNonLocalMounts,
   resolveSafePath,
   type GuardPolicy,
   type GuardTicket
 } from '../src/main/guard'
 
 const isWindows = process.platform === 'win32'
+const isMac = process.platform === 'darwin'
 
 let root: string
 let allowed: string
@@ -100,6 +104,19 @@ describe('경로 정규화', () => {
   it('드라이브 루트는 허용 폴더로 받지 않는다', () => {
     expect(() => normalizeAllowedDirectories([path.parse(root).root], home)).toThrow()
     expect(() => normalizeAllowedDirectories([], home)).toThrow()
+  })
+
+  it.runIf(isMac)('macOS: 자모로 풀린 한글 이름(NFD)과 완성형(NFC)을 같은 경로로 본다', () => {
+    const composed = path.join(allowed, '작업공간'.normalize('NFC'))
+    const decomposed = path.join(allowed, '작업공간'.normalize('NFD'))
+    expect(composed).not.toBe(decomposed)
+    expect(isInside(path.join(decomposed, 'a.txt'), composed)).toBe(true)
+    expect(isInside(path.join(composed, 'a.txt'), decomposed)).toBe(true)
+    expect(isInside(path.join(root, '작업공간'.normalize('NFD')), composed)).toBe(false)
+    // 디스크에 자모로 풀려 적힌 폴더를 완성형으로 불러도 그 폴더(디스크에 적힌 표기)로 풀린다
+    fs.mkdirSync(decomposed)
+    expect(resolveSafePath(composed, allowed, home)).toBe(fs.realpathSync.native(decomposed))
+    expect(evaluate('read_text_file', { path: path.join(composed, 'x.txt') }).action).toBe('allow')
   })
 })
 
@@ -257,6 +274,26 @@ describe('금지 명령어', () => {
   ])('무해한 명령은 막지 않는다: %s', (command) => {
     expect(findBlockedCommand(command, BLOCKED)).toBeNull()
   })
+
+  it.each([
+    ['diskutil eraseDisk APFS Blank disk4', 'diskutil'],
+    ['/usr/sbin/diskutil list', 'diskutil'],
+    ['newfs_apfs /dev/disk4s1', 'newfs_apfs'],
+    ['defaults delete com.apple.dock', 'defaults delete'],
+    ['osascript -e \'tell application "Finder" to empty trash\'', 'osascript'],
+    ['echo ok && reboot', 'reboot'],
+    ['halt -q', 'halt'],
+    ['rm -Rf ~/Documents', 'rm -rf']
+  ])('macOS 명령 (기본 목록): %s → %s', (command, expected) => {
+    expect(findBlockedCommand(command, DEFAULT_BLOCKED_COMMANDS)).toBe(expected)
+  })
+
+  it.each(['defaults read com.apple.dock', 'open .', 'mdls note.txt', 'ls -la@', 'pbpaste > memo.txt'])(
+    'macOS 의 무해한 명령은 막지 않는다 (기본 목록): %s',
+    (command) => {
+      expect(findBlockedCommand(command, DEFAULT_BLOCKED_COMMANDS)).toBeNull()
+    }
+  )
 })
 
 describe('셸 명령 검증 (run_shell)', () => {
@@ -302,6 +339,31 @@ describe('셸 명령 검증 (run_shell)', () => {
     fs.mkdirSync(spaced, { recursive: true })
     expect(findEscapingPaths(`ls "${spaced}"`, allowed, policy.allowedDirectories, home)).toEqual([])
     expect(findEscapingPaths('cat docs/a.txt ./note.txt', allowed, policy.allowedDirectories, home)).toEqual([])
+  })
+
+  it.runIf(!isWindows)('sh: 작업 폴더를 밖으로 옮기는 cd 를 차단한다', () => {
+    // 대상 없는 cd 는 홈 폴더로 간다 → 그 뒤의 상대 경로가 홈 폴더 기준이 된다
+    expect(shell('cd && cat .ssh/id_rsa').action).toBe('block')
+    expect(shell('cd; ls').action).toBe('block')
+    expect(shell('builtin cd; ls').action).toBe('block')
+    // 직전 폴더($OLDPWD) · 어디로 갈지 알 수 없는 변수
+    expect(shell('cd - && ls').action).toBe('block')
+    expect(shell('cd $WHERE && ls').action).toBe('block')
+    expect(shell('cd "$(pwd)" && ls').action).toBe('block')
+    // 허용 폴더 안으로 가는 cd 는 그대로 된다
+    expect(shell('cd docs && ls').action).toBe('ask')
+    expect(shell('cd -P docs && ls -la').action).toBe('ask')
+    expect(findEscapingPaths('echo cd', allowed, policy.allowedDirectories, home)).toEqual([])
+  })
+
+  it.runIf(!isWindows)('sh: 다른 폴더로 펴지는 물결표와 임시 폴더 변수를 차단한다', () => {
+    expect(shell('cat ~root/.profile').action).toBe('block')
+    expect(shell('ls ~-').action).toBe('block')
+    expect(shell('sh -c "ls ~nobody"').action).toBe('block')
+    expect(shell('ls $TMPDIR').action).toBe('block')
+    expect(shell('cp note.txt ${TMPDIR}x').action).toBe('block')
+    // 이름 가운데의 물결표는 펴지지 않는다
+    expect(findEscapingPaths('cat note~1.txt', allowed, policy.allowedDirectories, home)).toEqual([])
   })
 
   it.runIf(isWindows)('Windows: cmd 스위치(/s 등)를 경로로 오해하지 않지만 루트 경로는 잡는다', () => {
@@ -366,9 +428,25 @@ describe('폴더 정리 계획 (organize_files)', () => {
 
   it('허용 폴더 밖으로 옮기는 규칙은 차단한다', () => {
     for (const folder of [outside, '../../outside', '..\\..\\outside', path.join(allowed, 'link-out'), '~/.ssh']) {
+      // POSIX 에서 역슬래시는 폴더 이름의 일부라 탈출이 아니다.
+      if (!isWindows && folder.includes('\\')) continue
       const decision = plan({ path: messy, rules: [{ folder, pattern: '*.jpg' }] })
       expect(decision.action, folder).toBe('block')
     }
+  })
+
+  it('자모로 풀린 한글 이름(macOS 에서 만든 파일)도 패턴에 맞고, macOS 의 시스템 파일은 대상이 아니다', () => {
+    const korean = path.join(allowed, 'korean')
+    fs.mkdirSync(korean)
+    fs.writeFileSync(path.join(korean, '보고서 초안.txt'.normalize('NFD')), 'x')
+    fs.writeFileSync(path.join(korean, '.DS_Store'), 'x')
+    fs.writeFileSync(path.join(korean, '.localized'), '')
+    const decision = plan({ path: korean, rules: [{ folder: '보고서', pattern: '보고서*' }] })
+    expect(decision.action).toBe('ask')
+    if (decision.action === 'block') return
+    const moves = decision.args.moves as { source: string; destination: string }[]
+    expect(moves.map((move) => path.basename(move.source).normalize('NFC'))).toEqual(['보고서 초안.txt'])
+    expect(decision.args.unmatched).toBe(0)
   })
 
   it('허용 폴더 밖을 정리하라는 요청은 차단한다', () => {
@@ -458,6 +536,16 @@ describe('읽기 · 정리 · 새로 만들기 범위', () => {
     expect(decide('read_text_file', { path: path.join(detour, 'id_rsa') }, READ_ONLY).action).toBe('block')
   })
 
+  it.runIf(isMac)('macOS: 읽기 차단 목록은 대소문자를 가리지 않는다', () => {
+    // 차단 목록을 읽을 때는 없던 폴더가 나중에 다른 대소문자로 생긴 경우
+    const late = { ...wide, readBlocked: normalizeReadBlocked(['~/.secrets'], home) }
+    fs.mkdirSync(path.join(home, '.Secrets'))
+    fs.writeFileSync(path.join(home, '.Secrets', 'token'), 't')
+    for (const target of ['~/.Secrets/token', '~/.SECRETS/token', path.join(home, '.secrets')]) {
+      expect(evaluateToolCall({ name: 'read_text_file', args: { path: target } }, late, READ_ONLY, home).action, target).toBe('block')
+    }
+  })
+
   it.runIf(isWindows)('네트워크·장치 경로는 파일시스템에 닿기 전에 거부한다', () => {
     const started = Date.now()
     for (const target of ['\\\\192.0.2.1\\share\\x.txt', '//192.0.2.1/share/x.txt', '\\\\?\\C:\\Windows\\win.ini', '\\\\.\\PhysicalDrive0']) {
@@ -533,6 +621,83 @@ describe('읽기 · 정리 · 새로 만들기 범위', () => {
     expect(guard.canRead(path.join(home, '.ssh'))).toBe(false)
     expect(new Guard(policy, home).canRead(path.join(outside, 'secret.txt'))).toBe(false)
     expect(new Guard(policy, home).canRead(path.join(allowed, 'note.txt'))).toBe(true)
+  })
+})
+
+describe('이 컴퓨터 밖의 볼륨 (macOS)', () => {
+  const MOUNT_OUTPUT = [
+    '/dev/disk3s1s1 on / (apfs, sealed, local, read-only, journaled)',
+    'devfs on /dev (devfs, local, nobrowse)',
+    '/dev/disk3s5 on /System/Volumes/Data (apfs, local, journaled, nobrowse, protect, root data)',
+    'map auto_home on /System/Volumes/Data/home (autofs, automounted, nobrowse)',
+    '//me@nas.local/share on /Volumes/share (smbfs, nodev, nosuid, mounted by me)',
+    'nas.local:/export on /Volumes/My NFS (1) (nfs, nodev, nosuid, mounted by me)',
+    '/dev/disk4s1 on /Volumes/USB Disk (exfat, local, nodev, nosuid, noowners)',
+    '/Users/me/Downloads/Some App.app on /private/var/folders/x/T/AppTranslocation/1234 (nullfs, local, nodev, nosuid, read-only, nobrowse, mounted by me)'
+  ].join('\n')
+
+  it('mount 출력에서 이 Mac 의 디스크(local)가 아닌 볼륨의 자리를 골라낸다', () => {
+    expect(parseNonLocalMounts(MOUNT_OUTPUT)).toEqual(['/System/Volumes/Data/home', '/Volumes/share', '/Volumes/My NFS (1)'])
+    // 루트가 보이지 않는 출력은 믿지 않는다
+    expect(parseNonLocalMounts('')).toBeNull()
+    expect(parseNonLocalMounts('mount: command failed')).toBeNull()
+  })
+
+  describe.runIf(isMac)('네트워크 볼륨 아래의 경로', () => {
+    let share: string
+    let wide: GuardPolicy
+    const realRead = hostVolumes.read
+    /** share 폴더를 네트워크 공유가 붙은 자리인 것처럼 꾸민다 */
+    const pretendMounted = (): void => {
+      hostVolumes.read = () => `/dev/disk3s1s1 on / (apfs, sealed, local, read-only, journaled)\n//me@nas.local/share on ${share} (smbfs, nodev, nosuid, mounted by me)\n`
+      hostVolumes.cache = null
+    }
+    const read = (target: string, scope: GuardPolicy = wide): ReturnType<typeof evaluateToolCall> =>
+      evaluateToolCall({ name: 'read_text_file', args: { path: target } }, scope, READ_ONLY, home)
+
+    beforeAll(() => {
+      share = path.join(root, 'share')
+      fs.mkdirSync(path.join(share, 'team'), { recursive: true })
+      fs.writeFileSync(path.join(share, 'x.txt'), 'remote')
+      fs.symlinkSync(share, path.join(outside, 'link-share'), 'dir')
+      wide = { ...policy, readEverywhere: true, readBlocked: [] }
+    })
+    beforeEach(pretendMounted)
+    afterEach(() => {
+      hostVolumes.read = realRead
+      hostVolumes.cache = null
+    })
+
+    it('읽기를 넓혀도 네트워크 볼륨은 읽지 않는다 (링크로 돌아가도)', () => {
+      const direct = read(path.join(share, 'x.txt'))
+      expect(direct.action).toBe('block')
+      expect(direct.action === 'block' && direct.reason).toContain('네트워크')
+      expect(read(share).action).toBe('block')
+      const detour = read(path.join(outside, 'link-share', 'x.txt'))
+      expect(detour.action === 'block' && detour.reason).toContain('Mac 밖')
+      expect(new Guard(wide, home).canRead(path.join(share, 'x.txt'))).toBe(false)
+      expect(evaluateToolCall({ name: 'run_shell', args: { command: `cat "${path.join(share, 'x.txt')}"` } }, wide, DESTRUCTIVE, home).action).toBe('block')
+      // 이 Mac 의 디스크에 있는 다른 곳은 그대로 읽는다
+      expect(read(path.join(outside, 'secret.txt')).action).toBe('allow')
+    })
+
+    it('허용 폴더 자체가 네트워크 볼륨에 있으면 그 안은 쓸 수 있다', () => {
+      const team = path.join(share, 'team')
+      const onShare = { ...wide, allowedDirectories: normalizeAllowedDirectories([team], home) }
+      expect(read(path.join(team, 'plan.txt'), onShare).action).toBe('allow')
+      expect(evaluateToolCall({ name: 'write_file', args: { path: path.join(team, 'new.txt'), content: 'x' } }, onShare, DESTRUCTIVE, home).action).toBe('ask')
+      // 같은 공유의 허용 폴더 밖은 여전히 읽지 않는다
+      expect(read(path.join(share, 'x.txt'), onShare).action).toBe('block')
+    })
+
+    it('볼륨 목록을 읽지 못하면 허용 폴더 밖은 읽지 않는다', () => {
+      hostVolumes.read = () => {
+        throw new Error('mount 실행 실패')
+      }
+      hostVolumes.cache = null
+      expect(read(path.join(outside, 'secret.txt')).action).toBe('block')
+      expect(read(path.join(allowed, 'note.txt')).action).toBe('allow')
+    })
   })
 })
 

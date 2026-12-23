@@ -1,5 +1,6 @@
 /** 승인 카드에 보여 줄 "실행 내용 미리보기"를 만든다. */
 import fs from 'node:fs'
+import { deviceName } from '@shared/platform'
 import { baseName, describeTool, folderName, parentPath, shortenPath } from '@shared/toolLabels'
 import type { ApprovalDetail, ApprovalRequest } from '@shared/types'
 
@@ -41,7 +42,8 @@ export function buildApprovalRequest(
   home: string
 ): ApprovalRequest {
   const description = describeTool(tool, args)
-  const show = (value: unknown): string => shortenPath(str(value), home)
+  // 화면에 보이는 경로는 완성형(NFC)으로: macOS 의 실경로는 한글이 자모로 풀려(NFD) 있을 수 있다
+  const show = (value: unknown): string => shortenPath(str(value), home).normalize('NFC')
   const details: ApprovalDetail[] = []
   let summary = description.label
 
@@ -95,7 +97,7 @@ export function buildApprovalRequest(
       const lines = used.map((rule) => {
         const names = moves.filter((move) => parentPath(move.destination).toLowerCase() === rule.folder.toLowerCase()).map((move) => baseName(move.source))
         const shown = names.slice(0, 2).join(', ') + (names.length > 2 ? ` 외 ${names.length - 2}개` : '')
-        return `${folderName(rule.folder)} ← ${rule.count}개  ·  ${shown}`
+        return `${folderName(rule.folder)} ← ${rule.count}개  ·  ${shown}`.normalize('NFC')
       })
       details.push({ kind: 'path', label: '정리할 폴더', value: show(args.path) })
       details.push({ kind: 'code', label: '옮길 내용', value: lines.join('\n'), note: `파일 ${moves.length.toLocaleString('ko-KR')}개` })
@@ -116,7 +118,7 @@ export function buildApprovalRequest(
     case 'run_shell': {
       details.push({ kind: 'code', label: '명령', value: clip(str(args.command), 1200) })
       details.push({ kind: 'path', label: '실행 위치', value: show(args.cwd) })
-      summary = '이 PC에서 명령을 실행해요'
+      summary = `이 ${deviceName(process.platform)}에서 명령을 실행해요`
       break
     }
     default: {
@@ -131,5 +133,5 @@ export function buildApprovalRequest(
     }
   }
 
-  return { requestId, callId, tool, kind: description.kind, title: description.title, summary, details }
+  return { requestId, callId, tool, kind: description.kind, title: description.title, summary: summary.normalize('NFC'), details }
 }

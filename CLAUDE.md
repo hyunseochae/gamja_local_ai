@@ -57,4 +57,10 @@
 * `guard.ts`를 수정할 때는 반드시 `tests/guard.test.ts`를 실행해 보안 회귀가 없는지 확인한다.
 * 도구 실행 경로는 `guard.authorize()` → 실행 티켓 → `tools.execute(ticket)` 하나뿐이다. 티켓 없이 도구를 실행하는 경로를 만들지 않는다.
 * 클릭 통과는 DOM `mouseleave` 를 믿지 않는다. Windows 에서 통과→수신 전환 직후 가짜 `mouseleave` 가 끼어들어 감자 클릭이 뒤쪽 창으로 새기 때문에, 커서 위치는 Main 이 OS 에서 직접 읽어 Renderer 에 알려 준다 (`src/main/ipc.ts`, `useClickThrough.ts`). 이 부분을 고치면 실제 마우스로 감자를 눌러 확인한다.
+* **macOS 에서 지킬 것** (Windows 와 다르게 동작하는 부분. 고치면 Mac 에서 다시 확인한다)
+  * 창은 `type: 'panel'` + `acceptFirstMouse` 로 만든다 (`src/main/index.ts`). 패널이어야 감자를 눌러도 쓰던 앱이 비활성화되지 않고, 채팅을 닫을 때의 `blur()` 가 키보드를 그 앱으로 돌려준다. 일반 창으로 바꾸면 첫 클릭이 창을 깨우는 데 쓰이고 포커스가 돌아가지 않는다.
+  * 앱 메뉴를 없애지 않는다 (`Menu.setApplicationMenu(null)` 금지). macOS 의 ⌘C·⌘V 는 편집 메뉴 항목을 통해서만 동작한다.
+  * 한글 파일 이름은 자모가 풀린 형태(NFD)로 저장될 수 있다. 경로 비교(`guard.ts` 의 `isInside`)와 이름 찾기는 NFC 로 맞춰서 하고, 모델·화면에 보여 주는 도구 결과도 NFC 로 바꾼다 (`ToolRegistry.execute`). 파일을 실제로 여는 경로는 디스크의 형태 그대로 둔다.
+  * 네트워크 볼륨은 `\\서버` 꼴이 아니라 `/Volumes/…` 같은 평범한 경로로 보인다. `mount` 표에서 `local` 이 아닌 볼륨은 네트워크 경로로 취급하고(`isOnNonLocalVolume`), 표를 읽지 못하면 읽기를 막는다.
+  * 셸은 `sh` 다. `cd`(인자 없음)·`cd -`·`~user`·`$TMPDIR` 처럼 작업 폴더 밖으로 나가는 표현은 가드가 막는다.
 * 감자 이미지를 바꿀 때는 원본 사진을 `assets/potato/originals/` 에 두고 `scripts/make-cutouts.py` 로 투명 PNG 를 다시 만든다.
