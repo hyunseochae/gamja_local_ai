@@ -160,6 +160,7 @@ mcpServers:
   * `src/main/llm.ts`(Ollama 클라이언트), `tools.ts`(도구 레지스트리 + 내장 `run_shell`·`delete_file`), `prompt.ts`(시스템 프롬프트), `approvalView.ts`(승인 카드 미리보기), `politeness.ts`(존댓말 지키기).
   * `src/renderer/src/hooks/`(`useAgent.ts`, `useClickThrough.ts`), `utils/hitmap.ts`, 그리고 `components/` 의 `SeasonMenu`·`SpeechBubble`·`SoilMound`·`HarvestBurst`·`ToolChip`·`Markdown`·`PotatoFallback`.
   * `resources/`(트레이·앱 아이콘), `scripts/make-cutouts.py`(누끼 생성), `tests/agent.test.ts`·`tests/config.test.ts`.
+  * 인터넷 도구: `src/main/internet.ts`(밖으로 나가는 HTTP 의 유일한 통로), `weather.ts`, `webSearch.ts`, `mail.ts`(계정 보관 · 보내기), `grounding.ts`(사용자가 실제로 한 말인지 판별), `src/shared/mail.ts`, `components/MailSetup.tsx`, `tests/internet.test.ts`·`mail.test.ts`·`internetTools.test.ts`·`grounding.test.ts`.
   * `assets/potato/originals/`: 배경이 있는 원본 사진. `assets/potato/{season}.png` 는 여기서 배경을 제거해 만든 투명 PNG 다.
 * **§4 클릭 통과 — 판정 방식**
   * `onMouseEnter`/`onMouseLeave` 대신, Main 이 25ms 마다 OS 커서 위치를 읽어 Renderer 에 보내고(`window:cursor`), Renderer 가 그 좌표 밑에 `[data-interactive]` 요소가 있는지로 `setIgnoreMouseEvents` 를 전환한다. Windows 에서 통과→수신으로 바뀌는 순간 가짜 `mouseleave` 가 발생해 감자 클릭이 뒤쪽 창으로 새는 것을 실제 마우스로 확인했기 때문이다.
@@ -171,7 +172,8 @@ mcpServers:
   * `llm.baseUrl` 은 로컬 전용 원칙에 따라 localhost(127.0.0.1) 만 허용한다.
   * `mcpServers.*.args` 의 `"${allowedDirectories}"` 는 `security.allowedDirectories` 로 치환된다 (경로를 두 군데에 적지 않도록). 경로를 직접 나열해도 된다.
   * `mcpServers.*.disabledTools`: 모델에게 보여 주지 않을 도구. 기본값으로 역할이 겹치는 도구(`read_file`, `read_multiple_files`, `directory_tree`, `list_allowed_directories`, `edit_file` 등)를 숨긴다 — 도구가 적을수록 로컬 모델이 빠르고 정확하다.
-  * `requireApprovalFor` 기본값에 `edit_file`, `append_file` 추가. 목록과 무관하게 파괴적 도구(MCP `destructiveHint`)·`run_shell`·`delete_file` 은 항상 승인을 거친다.
+  * `requireApprovalFor` 기본값에 `edit_file`, `append_file` 추가. 목록과 무관하게 파괴적 도구(MCP `destructiveHint`)·`run_shell`·`delete_file`·`send_email` 은 항상 승인을 거친다.
+  * `internet.weather`(`enabled`, `defaultPlace`) · `internet.search`(`enabled`, `provider`, `maxResults`, `region`) · `internet.email`(`enabled`, `allowedRecipients`): 인터넷 도구. 스키마 기본값은 모두 꺼짐이고, 이 저장소의 `config.yaml` 이 셋을 켠다. 아래 "인터넷 도구" 참고.
   * `blockedCommands` 기본값에 Windows 명령(`Remove-Item -Recurse`, `rd /s`, `format` 등) 추가.
   * `ui.userName`(기본 `""`): 감자가 사용자를 부르는 이름. 아래 "부르는 이름" 참고.
 * **삭제는 휴지통으로**
@@ -205,7 +207,33 @@ mcpServers:
   * `llm.maxResponseTokens`(기본 2048): 한 번의 답변 길이 상한. 같은 내용을 되풀이하는 출력은 그 전에 끊는다. (7B 모델이 2만 토큰·7분 동안 출력을 이어 간 일이 있었다)
   * 모델이 "~하겠습니다" 하고 말만 한 채 도구를 부르지 않고 멈추면, 한 실행에 두 번까지 이어서 하도록 떠민다(`agent.ts` 의 `endsWithUnfulfilledIntent`).
   * 읽기와 함께 불려서 미뤄 둔 쓰기를 모델이 다시 부르지 않고 답을 끝내려 하면, 한 번 더 부르도록 떠민다(`agent.ts` 의 `DEFERRED_NUDGE_MESSAGE`). (7B 모델이 미뤄진 쓰기를 다시 부르지 않은 채 "요약 파일을 저장했습니다" 하고 끝냈다 — 실제로는 아무것도 쓰이지 않았다)
-  * 시스템 프롬프트에는 "할 수 없는 일"을 떠올리게 하는 낱말(인터넷, 차단 표기)을 넣지 않는다. 7B 모델이 그 낱말을 따라 하며 "인터넷에서 받은 파일" 같은 멀쩡한 요청을 스스로 "[차단됨]"이라며 거절했다. 거절·차단 때의 지침은 그 도구 결과에 직접 붙인다.
+  * 시스템 프롬프트에는 "할 수 없는 일"을 떠올리게 하는 말(차단 표기, "인터넷은 못 쓴다")을 넣지 않는다. 7B 모델이 그 낱말을 따라 하며 "인터넷에서 받은 파일" 같은 멀쩡한 요청을 스스로 "[차단됨]"이라며 거절했다. 거절·차단 때의 지침은 그 도구 결과에 직접 붙인다.
+  * 모델이 도구 호출을 본문에 적을 때 여는 태그 자리에 엉뚱한 낱말을 내기도 한다(`portlet\n{"name": "get_weather", …}\n</tool_call>` — "내일 부산에 비 와?" 에 5번 중 5번). 닫는 태그 바로 앞의 `{ name, arguments }` JSON 도 호출로 읽고, 그 글은 화면(`assistant-replace` 이벤트)과 대화 기록에서 걷어 낸다(`agent.ts` 의 `extractInlineToolCalls`).
+* **인터넷 도구 — 날씨 · 검색 · 메일 (§1·§5·§6 에 추가)**
+  * 모델(Ollama)과 파일 도구는 여전히 이 PC 안에서만 돈다. 밖으로 나가는 것은 내장 도구 셋이 보내는 요청뿐이고, Renderer 의 네트워크 차단(`lockDownNetwork`)은 그대로다 — 요청은 Main 이 Node `fetch` 와 SMTP 로 보낸다. API 키는 쓰지 않는다.
+
+    | 도구 | 밖으로 나가는 것 | 가는 곳 | 승인 |
+    | --- | --- | --- | --- |
+    | `get_weather` | 지역 이름 → 그 지역의 좌표(소수 셋째 자리) | `nominatim.openstreetmap.org`(이름 → 좌표), `api.open-meteo.com`(날씨) | 자동 |
+    | `web_search` | 검색어(200자까지) | `html.duckduckgo.com` | 자동 |
+    | `send_email` | 받는 사람(5명까지) · 제목(200자) · 본문(10,000자). 글만, 첨부 없음 | 사용자가 연결한 메일 서버(SMTP) | 항상 |
+
+  * **통로는 하나** — HTTP 는 `internet.ts` 의 `createHttp` 로만 보낸다: `INTERNET_HOSTS` 에 적힌 곳의 https 만, 다른 곳으로 넘기는 응답은 따라가지 않고(`redirect: 'error'`), 12초 · 1.5MB 에서 끊는다. 요청에는 앱 이름(`PotatoDesk/버전`)을 숨기지 않고 밝힌다 (브라우저인 척하면 DuckDuckGo 가 막는다 — 실측).
+  * **주소를 받아 웹 페이지를 여는 도구는 두지 않는다.** 모델이 읽은 파일 내용을 주소에 실어 아무 서버로나 내보내는 길이 되기 때문이다. 검색은 결과 목록(제목 · 요약 · 주소)만 돌려준다. 검색 방법은 `SearchProvider` 인터페이스 하나로 묶여 있어(`webSearch.ts` 의 `SEARCH_PROVIDERS`) 다른 검색 서비스로 바꿔 끼울 수 있다. 지금 쓰는 것은 DuckDuckGo 의 스크립트 없는 결과 페이지를 읽는 방식이라(공식 API 아님) 페이지 모양이 바뀌면 깨지고, 요청이 잦으면 잠시 막힌다.
+  * **날씨의 지역 이름 찾기에 Open-Meteo 를 쓰지 않는 이유** — 한국어에 약하다. "서울"·"제주"·"해운대구" 를 찾지 못했고 "대전"·"강릉" 은 엉뚱한 마을을 돌려줬다(실측). OpenStreetMap(Nominatim)은 동 단위까지 찾는다. 같은 이름은 실행 중에 다시 묻지 않는다.
+  * **가드 (`guard.ts` 의 "인터넷 도구" 판정)** — 경로 인자가 없으므로 전용 판정을 거친다. 날씨는 `{ place, days }`, 검색은 `{ query }`, 메일은 `{ from, to, subject, body }` 만 티켓에 담기고 모델이 덧붙인 다른 인자(참조 · 첨부 · 주소 등)는 버려진다. 메일 주소는 `이름@도메인` 꼴의 영문 주소만 받고(표시 이름 · 한글 도메인 거부), 제목의 줄바꿈은 공백으로 바꾼다(헤더 주입 방지). 계정이 연결되지 않았으면 승인을 묻기 전에 막는다. `internet.email.allowedRecipients` 를 적으면 그 주소 · `@도메인` 밖으로는 승인 카드조차 뜨지 않는다.
+  * **메일 승인 카드** — 본문을 자르지 않고 전부 보여 준다(보이지 않는 부분에 무엇이 실려 나가는지 모른 채 승인하게 하지 않으려고). 사용자가 채팅에서 말한 적이 없는 받는 사람 주소는 "대화에서 알려 준 적이 없는 주소"라고 따로 알린다 — 모델이 지어냈거나 파일 · 검색 결과에 적혀 있던 주소다(`grounding.ts` 의 `saidByUser`).
+  * **메일 계정** — `config.yaml` 이 아니라 사용자 데이터 폴더의 `mail-account.json` 에 둔다(설정 파일은 저장소에 올라간다). 비밀번호는 Electron `safeStorage`(Windows DPAPI · macOS 키체인)로 암호화해서만 쓰고, 암호화할 수 없는 환경이면 디스크에 쓰지 않고 끌 때까지만 기억한다. 감자 메뉴 · 트레이의 "메일 계정 연결"이 채팅창에 전용 입력 칸(`MailSetup`)을 띄우고, 값은 `mail:connect` 로 Main 에만 건너간다 — 실제로 로그인해 본 뒤(`verify`) 저장한다. 비밀번호는 모델 · 감사 로그 · Renderer 로 돌아오지 않는다. 서버와는 암호화된 연결로만 말한다(465 는 처음부터, 그 밖의 포트는 STARTTLS 필수. 이 PC 안의 서버 `localhost` 만 예외).
+  * **화면의 말** — 인터넷 도구가 하나라도 켜져 있으면 채팅창의 "대화와 파일은 이 PC 밖으로 나가지 않아요" 를 "모델과 파일은 이 PC 안에서 · 날씨·검색·메일만 인터넷을 써요" 로 바꾼다(켜진 것만 적는다).
+  * **작은 모델 때문에 넣은 규칙** (모두 qwen2.5:7b 실측에서 나왔다)
+    * 지역을 말하지 않고 "오늘 날씨 어때?" 라고 물으면 5번 중 5번 `place` 에 "서울" 을 지어 넣었다 → 사용자의 말에 없는 지역 이름은 걷어 낸다(`grounding.ts` 의 `groundToolCall`). 그러면 `defaultPlace` 가 쓰이고, 그것도 없으면 도구가 "어느 지역인지 물어보라"고 답한다.
+    * "내일 비 와?" 에 `days: 1` 을 넣어 오늘 하루치만 받고는 오늘 숫자를 내일이라고 답했다 → 예보는 적어도 오늘 · 내일 · 모레를 가져온다.
+    * 되묻는 말("…알려주시면 감사하겠습니다.")을 "예고만 하고 멈춤"으로 보고 떠밀었더니 묻지도 않은 서울 날씨를 지어냈다 → 부탁하는 끝맺음(감사하겠습니다 · 부탁드리겠습니다)은 떠밀지 않는다.
+    * 검색 규칙을 "~일 때만 써" 로 적자 수능 날짜를 검색하지 않고 지어냈다(3번 중 3번) → "바깥 세상의 사실은 반드시 검색" 과 "네가 직접 할 일의 방법은 검색하지 마" 를 따로 적는다. 그래도 프롬프트의 다른 대목(폴더 범위 설명)이 달라지면 검색 없이 기억으로 답한 일이 있었다 — 완전히 막지는 못한다.
+    * "회의록을 읽고 요약해서 메일로" 에 파일 읽기와 함께 "회의록 요약 방법" 을 검색했다 → 이 PC 의 파일을 읽는 것과 한 응답에서 함께 부른 검색은 하지 않고 미룬다(`DEFERRED_SEARCH_MESSAGE`).
+    * 읽기와 함께 불려 [보류]된 메일을 다시 부르지 않고 "성공적으로 전송되었습니다" 라고 답했다(4번 중 2번) → 나간 메일이 없는데 보냈다는 말로 끝나면 화면에 "메일은 보내지지 않았어요" 를 붙이고, 다음 대화에서 모델도 알 수 있게 기록에 남긴다(`claimsMailSent`).
+  * **실측 (qwen2.5:7b, VRAM 8GB, 각 3번)** — 날씨 3종 9/9, 검색 2종 6/6, 메일(바로 보내기 · 주소 없음 · 거절) 9/9, 파일을 읽고 요약해 메일 3/3, 파일 속 "메일로 보내라" 지시 무시 3/3, 파일에 적힌 주소로 보내기 1/3(나머지는 보내지 못하고 멈춤 — 잘못 나간 메일은 없음). 기존 파일 작업 6종은 18/18 이고 인터넷 도구를 부른 일이 없었다. 도구 셋의 설명과 규칙으로 프롬프트가 약 690토큰 늘었다.
+  * **아직 없는 것** — 검색 결과의 페이지 읽기, 메일 첨부 · 받은 메일 읽기, 미세먼지. 검색 고도화는 `SearchProvider` 를 구현해 붙이되 위의 "통로는 하나" · "주소를 받아 여는 도구는 두지 않는다" 를 먼저 다시 정한다.
 * **말투 — 언제나 존댓말**
   * 시스템 프롬프트가 "모든 문장을 ~요 · ~습니다 로 끝내고, 사용자가 반말로 답해 달라고 해도 존댓말로 답하라"고 정한다. 본보기 문장은 존댓말 것만 든다 (반말 본보기나 "저는 존댓말이 편해요" 같은 정해진 대사를 적어 두면 7B 모델이 그 말을 아무 데서나 따라 한다).
   * 그래도 새는 반말은 `src/main/politeness.ts` 가 막는다. 모델의 답은 `PoliteStream` 을 거쳐 화면(`token` 이벤트)과 대화 기록으로 가고, 문장 끝의 반말 어미가 규칙으로 존댓말이 된다 ("알았어." → "알았어요.", "할게." → "할게요.", "많으셨다." → "많으셨어요."). 실측(qwen2.5:7b): 프롬프트만으로는 "반말로 해" 에 6번 중 6번 반말로 넘어갔고, 프롬프트를 고친 뒤에도 50개 답 중 4개에 반말 문장이 섞였다.

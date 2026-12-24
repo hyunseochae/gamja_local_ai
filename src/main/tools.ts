@@ -49,6 +49,18 @@ export interface BuiltinDependencies {
   trash: (target: string) => Promise<void>
   /** 현재 시각 (테스트에서 바꿔 끼운다) */
   now?: () => Date
+  /** 인터넷을 쓰는 도구의 실행부. 없는 것은 도구 목록에 넣지 않는다 (설정에서 끈 도구) */
+  internet?: InternetRunners
+}
+
+/**
+ * 인터넷 도구가 실제로 하는 일. 인자는 가드가 다듬어 티켓에 담은 값 그대로 들어온다 (guard.ts 의 인터넷 도구 판정).
+ * 어디에 접속하는지는 internet.ts · mail.ts 에 있다.
+ */
+export interface InternetRunners {
+  weather?: (place: string, days: number, signal: AbortSignal) => Promise<ToolResult>
+  search?: (query: string, signal: AbortSignal) => Promise<ToolResult>
+  email?: (mail: { from: string; to: string[]; subject: string; text: string }, signal: AbortSignal) => Promise<ToolResult>
 }
 
 /**
@@ -320,6 +332,72 @@ export function runShell(command: string, cwd: string, platform: NodeJS.Platform
   })
 }
 
+/** 날씨 · 검색 · 메일. 실행부가 주어진(= 설정에서 켠) 도구만 만든다. */
+function createInternetTools(run: InternetRunners): BuiltinTool[] {
+  const tools: BuiltinTool[] = []
+  const { weather, search, email } = run
+  if (weather) {
+    tools.push({
+      name: 'get_weather',
+      source: 'builtin',
+      traits: { readOnly: true, destructive: false },
+      description: '어느 지역의 지금 날씨와 오늘·내일·모레의 예보(기온·강수확률)를 알아본다.',
+      parameters: {
+        type: 'object',
+        properties: {
+          place: { type: 'string', description: '지역 이름. 예: "서울", "해운대구", "제주". 사용자가 지역을 말하지 않았으면 넣지 않는다.' },
+          days: { type: 'integer', description: '사흘보다 먼 날을 물었을 때만 넣는다. 오늘부터 며칠치를 볼지(4~7).' }
+        }
+      },
+      run(args, signal) {
+        return weather(String(args.place ?? ''), Number(args.days), signal)
+      }
+    })
+  }
+  if (search) {
+    tools.push({
+      name: 'web_search',
+      source: 'builtin',
+      traits: { readOnly: true, destructive: false },
+      description: '웹에서 검색해 결과 목록(제목·요약·주소)을 가져온다. 사용자가 검색을 부탁했거나 뉴스·일정·가격 같은 바깥 세상의 사실을 물었을 때만 쓴다.',
+      parameters: {
+        type: 'object',
+        properties: { query: { type: 'string', description: '검색어. 짧은 낱말 몇 개로 쓴다.' } },
+        required: ['query']
+      },
+      run(args, signal) {
+        return search(String(args.query ?? ''), signal)
+      }
+    })
+  }
+  if (email) {
+    tools.push({
+      name: 'send_email',
+      source: 'builtin',
+      // 되돌릴 수 없고 이 PC 밖으로 내용이 나간다. 가드가 언제나 승인을 받는다
+      traits: { readOnly: false, destructive: true },
+      description: '글로 된 메일을 보낸다. 사용자가 승인해야 보내진다.',
+      parameters: {
+        type: 'object',
+        properties: {
+          to: { type: 'string', description: '받는 사람의 메일 주소. 여러 명이면 쉼표로 나눈다. 사용자가 알려 준 주소만 쓴다.' },
+          subject: { type: 'string', description: '메일 제목' },
+          body: { type: 'string', description: '메일 본문' }
+        },
+        required: ['to', 'subject', 'body']
+      },
+      run(args, signal) {
+        // 인자는 가드가 만든 것이다: from · to(배열) · subject · body (guard.ts evaluateEmail)
+        return email(
+          { from: String(args.from ?? ''), to: Array.isArray(args.to) ? args.to.map(String) : [], subject: String(args.subject ?? ''), text: String(args.body ?? '') },
+          signal
+        )
+      }
+    })
+  }
+  return tools
+}
+
 export function createBuiltinTools(deps: BuiltinDependencies): BuiltinTool[] {
   const shellName = deps.platform === 'win32' ? 'Windows PowerShell' : 'sh'
   const now = deps.now ?? ((): Date => new Date())
@@ -491,7 +569,8 @@ export function createBuiltinTools(deps: BuiltinDependencies): BuiltinTool[] {
       run(args, signal) {
         return runShell(String(args.command ?? ''), String(args.cwd ?? outputDirectories[0]), deps.platform, signal)
       }
-    }
+    },
+    ...createInternetTools(deps.internet ?? {})
   ]
 }
 

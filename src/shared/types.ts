@@ -1,5 +1,6 @@
 /** Main · Preload · Renderer 가 함께 쓰는 타입. 런타임 의존성이 없어야 한다. */
 import type { OverlayLayout } from './layout'
+import type { MailAccountView, MailConnectRequest, MailConnectResult } from './mail'
 
 /** 감자의 크기와 창 안 배치. Main 이 정하고 Renderer 가 그대로 그린다. */
 export interface OverlayState {
@@ -20,11 +21,28 @@ export type SeasonOverride = 'auto' | Season
  */
 export type ToolStatus = 'awaiting' | 'running' | 'done' | 'error' | 'blocked' | 'denied'
 
-export type ToolKind = 'list' | 'read' | 'write' | 'edit' | 'mkdir' | 'move' | 'copy' | 'delete' | 'search' | 'info' | 'shell' | 'other'
+export type ToolKind =
+  | 'list'
+  | 'read'
+  | 'write'
+  | 'edit'
+  | 'mkdir'
+  | 'move'
+  | 'copy'
+  | 'delete'
+  | 'search'
+  | 'info'
+  | 'shell'
+  | 'weather'
+  | 'web'
+  | 'mail'
+  | 'other'
 
 export type ApprovalDetail =
   | { kind: 'path'; label: string; value: string }
   | { kind: 'code'; label: string; value: string; note?: string }
+  /** 글 그대로 (메일 본문처럼 사람이 읽는 글). 잘리지 않은 전체를 담는다 */
+  | { kind: 'text'; label: string; value: string; note?: string }
   | { kind: 'diff'; label: string; removed: string; added: string }
   | { kind: 'warning'; value: string }
 
@@ -50,9 +68,12 @@ export type AgentEvent =
   | { type: 'status'; runId: string; text: string }
   | { type: 'assistant-start'; runId: string; messageId: string }
   | { type: 'token'; runId: string; messageId: string; text: string }
+  /** 이미 보여 준 답의 글을 바꾼다 (모델이 본문에 적어 넣은 도구 호출을 걷어 낼 때). 빈 글이면 그 말풍선을 없앤다 */
+  | { type: 'assistant-replace'; runId: string; messageId: string; text: string }
   | { type: 'tool-start'; runId: string; callId: string; tool: string; kind: ToolKind; label: string; status: ToolStatus }
   | { type: 'tool-update'; runId: string; callId: string; status: ToolStatus }
   | { type: 'tool-end'; runId: string; callId: string; status: ToolStatus; result: string }
+  /** message: 끝나면서 사용자에게 알릴 말. reason 이 done 인데 message 가 있으면 답을 바로잡는 경고다 (예: 메일이 나가지 않았다) */
   | { type: 'run-end'; runId: string; reason: RunEndReason; message?: string }
 
 export interface Bootstrap {
@@ -69,9 +90,20 @@ export interface Bootstrap {
   outputDirectories: string[]
   /** 읽기는 이 PC 의 어느 폴더든 되는가 */
   readEverywhere: boolean
+  /** 켜져 있는 인터넷 도구. 하나라도 켜져 있으면 화면의 "이 PC 밖으로 나가지 않아요" 문구가 바뀐다 */
+  internet: InternetTools
+  /** 연결된 메일 계정 (비밀번호는 담기지 않는다) */
+  mail: MailAccountView
   configPath: string | null
   /** 설정 파일에 문제가 있으면 그 설명. 이때 에이전트는 실행되지 않는다. */
   configError?: string
+}
+
+/** 인터넷을 쓰는 도구가 켜져 있는가 */
+export interface InternetTools {
+  weather: boolean
+  search: boolean
+  email: boolean
 }
 
 export interface Health {
@@ -95,6 +127,8 @@ export type UiCommand =
   | { type: 'overlay-changed'; overlay: OverlayState }
   /** 부르는 이름을 다시 정한다 (채팅을 열고 감자가 이름을 물어본다) */
   | { type: 'ask-name' }
+  /** 메일 계정을 연결한다 (채팅을 열고 입력 칸을 보여 준다) */
+  | { type: 'mail-setup' }
 
 export interface SendResult {
   ok: boolean
@@ -119,6 +153,9 @@ export interface PotatoApi {
   setPotatoScale(scale: number): void
   /** 감자가 부를 이름을 정한다. "현서라고 불러줘" 같은 대답에서 이름만 골라 저장한다 */
   setUserName(answer: string): Promise<UserNameResult>
+  /** 메일 계정으로 실제 로그인해 보고, 되면 저장한다. 비밀번호는 이 호출로만 Main 에 건너가고 돌아오지 않는다 */
+  connectMail(request: MailConnectRequest): Promise<MailConnectResult>
+  disconnectMail(): Promise<MailAccountView>
   /** 감자를 집어 들었다 — 놓을 때까지 창이 커서를 따라다닌다 */
   startDrag(): void
   /** 감자를 내려놓았다 — 그 자리에 심고 위치를 저장한다. 결과는 overlay-changed 로 온다 */

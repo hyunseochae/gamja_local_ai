@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import { deviceName } from '@shared/platform'
 import { baseName, describeTool, folderName, parentPath, shortenPath } from '@shared/toolLabels'
 import type { ApprovalDetail, ApprovalRequest } from '@shared/types'
+import { saidByUser } from './grounding'
 
 const PREVIEW_LINES = 12
 const PREVIEW_CHARS = 700
@@ -39,7 +40,9 @@ export function buildApprovalRequest(
   callId: string,
   tool: string,
   args: Record<string, unknown>,
-  home: string
+  home: string,
+  /** 사용자가 채팅에서 한 말들. 주면, 거기에 없는 메일 주소를 카드에서 따로 알린다 */
+  said?: readonly string[]
 ): ApprovalRequest {
   const description = describeTool(tool, args)
   // 화면에 보이는 경로는 완성형(NFC)으로: macOS 의 실경로는 한글이 자모로 풀려(NFD) 있을 수 있다
@@ -119,6 +122,35 @@ export function buildApprovalRequest(
       details.push({ kind: 'code', label: '명령', value: clip(str(args.command), 1200) })
       details.push({ kind: 'path', label: '실행 위치', value: show(args.cwd) })
       summary = `이 ${deviceName(process.platform)}에서 명령을 실행해요`
+      break
+    }
+    case 'send_email': {
+      const to = (Array.isArray(args.to) ? args.to : []).map(String)
+      const body = str(args.body)
+      details.push({ kind: 'path', label: '받는 사람', value: to.join(', ') })
+      // 사용자가 말한 적 없는 주소: 모델이 지어냈거나, 읽은 파일·검색 결과에 적혀 있던 주소다
+      const unsaid = said ? to.filter((address) => !saidByUser(address, said)) : []
+      if (unsaid.length > 0) {
+        details.push({ kind: 'warning', value: `대화에서 알려 준 적이 없는 주소예요: ${unsaid.join(', ')}. 감자가 파일이나 검색 결과에서 가져왔을 수 있으니 맞는 주소인지 꼭 확인해 주세요.` })
+      }
+      details.push({ kind: 'path', label: '보내는 곳', value: str(args.from) })
+      details.push({ kind: 'path', label: '제목', value: str(args.subject) })
+      // 본문은 자르지 않는다: 보이지 않는 부분에 무엇이 실려 나가는지 모른 채 승인하게 해서는 안 된다
+      details.push({ kind: 'text', label: '보낼 내용', value: body, note: `${body.length.toLocaleString('ko-KR')}자` })
+      details.push({ kind: 'warning', value: `이 ${deviceName(process.platform)} 밖으로 나가는 메일이에요. 받는 사람과 내용을 끝까지 확인해 주세요.` })
+      summary = `${to[0] ?? ''}${to.length > 1 ? ` 외 ${to.length - 1}명` : ''}에게 메일을 보내요`
+      break
+    }
+    case 'web_search': {
+      details.push({ kind: 'path', label: '검색어', value: str(args.query) })
+      details.push({ kind: 'warning', value: '검색어가 인터넷 검색 서비스로 전송돼요.' })
+      summary = '인터넷에서 검색해요'
+      break
+    }
+    case 'get_weather': {
+      details.push({ kind: 'path', label: '지역', value: str(args.place) || '(정하지 않음)' })
+      details.push({ kind: 'warning', value: '지역 이름이 인터넷 날씨 서비스로 전송돼요.' })
+      summary = '인터넷에서 날씨를 가져와요'
       break
     }
     default: {

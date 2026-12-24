@@ -98,6 +98,15 @@ function reduce(state: State, action: Action): State {
             ...state,
             items: patch(state.items, event.messageId, (item) => (item.kind === 'assistant' ? { ...item, text: item.text + event.text } : item))
           }
+        case 'assistant-replace':
+          // 모델이 본문에 적어 넣은 도구 호출을 걷어 낸 글로 바꾼다. 남는 글이 없으면 말풍선째 없앤다
+          return {
+            ...state,
+            items:
+              event.text === ''
+                ? state.items.filter((item) => item.id !== event.messageId)
+                : patch(state.items, event.messageId, (item) => (item.kind === 'assistant' ? { ...item, text: event.text } : item))
+          }
         case 'tool-start':
           if (state.items.some((item) => item.id === event.callId)) {
             return { ...state, items: patch(state.items, event.callId, (item) => (item.kind === 'tool' ? { ...item, status: event.status } : item)) }
@@ -126,6 +135,9 @@ function reduce(state: State, action: Action): State {
             items = [...items, { kind: 'notice', id: nextId('notice'), tone: 'info', text: event.message }]
           } else if (event.reason === 'aborted') {
             items = [...items, { kind: 'notice', id: nextId('notice'), tone: 'info', text: '여기서 멈췄어요.' }]
+          } else if (event.reason === 'done' && event.message) {
+            // 감자의 답을 바로잡는 말 (예: 보냈다고 했지만 메일이 나가지 않았다)
+            items = [...items, { kind: 'notice', id: nextId('notice'), tone: 'error', text: event.message }]
           }
           return { ...state, items, running: false, status: '', finishedAt: Date.now(), finishedReason: event.reason }
         }

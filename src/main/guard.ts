@@ -4,8 +4,9 @@
  *  1. 경로 검증: path.resolve + realpath 로 정규화한 뒤, 그 도구가 하려는 일(읽기·정리·새로 만들기)에
  *     허용된 범위 안인지 확인
  *  2. 셸 명령 검증: 금지 명령어 · 허용 폴더 밖을 가리키는 경로 차단
- *  3. HITL: 승인 대상 도구는 사용자가 채팅창에서 [승인]을 누를 때까지 대기
- *  4. 통과한 호출에만 1회용 실행 티켓을 발급 (티켓 없이는 도구가 실행되지 않는다)
+ *  3. 인터넷 도구 검증: 날씨·검색은 지역 이름·검색어만, 메일은 받는 사람·제목·본문만 다듬어 통과 (그 밖의 인자는 버린다)
+ *  4. HITL: 승인 대상 도구는 사용자가 채팅창에서 [승인]을 누를 때까지 대기
+ *  5. 통과한 호출에만 1회용 실행 티켓을 발급 (티켓 없이는 도구가 실행되지 않는다)
  *
  * Electron 에 의존하지 않는 순수 Node 코드라 vitest 로 단위 테스트한다. (tests/guard.test.ts)
  * 이 파일을 고치면 반드시 테스트를 돌려 보안 회귀가 없는지 확인할 것.
@@ -15,7 +16,10 @@ import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { isEmailAddress, MAIL_BODY_MAX, MAIL_MAX_RECIPIENTS, MAIL_SUBJECT_MAX } from '@shared/mail'
 import { deviceName } from '@shared/platform'
+import { parseForecastDays } from './weather'
+import { SEARCH_QUERY_MAX } from './webSearch'
 
 /** 차단 이유에 쓰는 이 컴퓨터의 이름 ("PC" · "Mac") */
 const DEVICE = deviceName(process.platform)
@@ -44,6 +48,20 @@ export interface GuardPolicy {
   readBlocked?: string[]
   requireApprovalFor: string[]
   blockedCommands: string[]
+  /** 인터넷을 쓰는 도구(날씨·검색·메일)의 정책. 없으면 셋 다 꺼진 것으로 본다 */
+  internet?: InternetPolicy
+}
+
+export interface InternetPolicy {
+  weather: boolean
+  /** 지역을 말하지 않고 날씨를 물었을 때 쓰는 곳. 비어 있으면 도구가 "사용자에게 물어보라"고 답한다 */
+  defaultPlace: string
+  search: boolean
+  email: boolean
+  /** 연결된 메일 계정의 보내는 주소. 연결되지 않았으면 null */
+  mailSender: () => string | null
+  /** 비어 있지 않으면 여기 적힌 주소·도메인("@example.com")에게만 보낼 수 있다. 소문자 */
+  allowedRecipients: string[]
 }
 
 /** 경로 인자가 쓰이는 용도 */
@@ -65,7 +83,7 @@ export type GuardDecision =
   | { action: 'block'; reason: string }
 
 /** 설정과 무관하게 항상 승인을 거치는 도구 */
-export const ALWAYS_REQUIRE_APPROVAL: readonly string[] = ['run_shell', 'delete_file', 'delete_directory']
+export const ALWAYS_REQUIRE_APPROVAL: readonly string[] = ['run_shell', 'delete_file', 'delete_directory', 'send_email']
 
 // ───────────────────────────── 경로 ─────────────────────────────
 
@@ -800,6 +818,95 @@ function evaluateOrganize(call: ToolCall, policy: GuardPolicy, home: string): Gu
   }
 }
 
+// ───────────────────────────── 인터넷 도구 (날씨 · 검색 · 메일) ─────────────────────────────
+
+/** 날씨를 물을 수 있는 지역 이름의 최대 길이 */
+const PLACE_MAX = 60
+
+/** 모델이 인자 이름을 조금 다르게 적어도 받아 준다: keys 가운데 처음으로 값이 있는 것 */
+function firstArgument(args: Record<string, unknown>, keys: readonly string[]): unknown {
+  for (const key of keys) {
+    if (args[key] !== undefined && args[key] !== null && args[key] !== '') return args[key]
+  }
+  return undefined
+}
+
+/** 한 줄짜리 글로 다듬는다: 줄바꿈·제어 문자를 공백으로 바꾸고 공백을 모은다. 문자열이 아니면 빈 글 */
+function oneLine(value: unknown): string {
+  // 줄바꿈이 남으면 메일 제목에 머리글 줄을 끼워 넣을 수 있다 (헤더 주입)
+  return typeof value === 'string' ? value.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, ' ').replace(/\s+/g, ' ').trim() : ''
+}
+
+const approvalFor = (name: string, policy: GuardPolicy): 'ask' | 'allow' => (policy.requireApprovalFor.includes(name) ? 'ask' : 'allow')
+
+/** get_weather: 밖으로 나가는 것은 지역 이름 하나뿐이다 */
+function evaluateWeather(call: ToolCall, policy: GuardPolicy): GuardDecision {
+  const internet = policy.internet
+  if (!internet?.weather) return { action: 'block', reason: '날씨 도구가 설정에서 꺼져 있습니다' }
+  const place = oneLine(firstArgument(call.args, ['place', 'city', 'region', 'location', 'area']))
+  if (place.length > PLACE_MAX) return { action: 'block', reason: `지역 이름이 너무 깁니다 (${PLACE_MAX}자까지)` }
+  return { action: approvalFor(call.name, policy), args: { place: place || internet.defaultPlace, days: parseForecastDays(call.args.days) } }
+}
+
+/** web_search: 밖으로 나가는 것은 검색어 하나뿐이다. 길이를 묶어 파일 내용을 통째로 실어 보내지 못하게 한다 */
+function evaluateSearch(call: ToolCall, policy: GuardPolicy): GuardDecision {
+  if (!policy.internet?.search) return { action: 'block', reason: '검색 도구가 설정에서 꺼져 있습니다' }
+  const query = oneLine(firstArgument(call.args, ['query', 'q', 'keyword', 'keywords', 'text']))
+  if (query === '') return { action: 'block', reason: '검색어(query)가 비어 있습니다' }
+  if (query.length > SEARCH_QUERY_MAX) return { action: 'block', reason: `검색어가 너무 깁니다 (${SEARCH_QUERY_MAX}자까지)` }
+  return { action: approvalFor(call.name, policy), args: { query } }
+}
+
+/**
+ * send_email: 받는 사람·제목·본문을 다듬어, 그 셋과 보내는 주소만 담은 인자를 돌려준다.
+ * 메일은 이 PC 의 내용을 밖으로 내보내는 일이므로 설정과 무관하게 언제나 사용자의 승인을 받는다.
+ * 모델이 덧붙인 다른 인자(참조·첨부 등)는 여기서 버려지므로, 승인 카드에 보이는 것이 보내지는 것의 전부다.
+ */
+function evaluateEmail(call: ToolCall, policy: GuardPolicy): GuardDecision {
+  const internet = policy.internet
+  if (!internet?.email) return { action: 'block', reason: '메일 도구가 설정에서 꺼져 있습니다' }
+  const from = internet.mailSender()
+  if (!isEmailAddress(from)) {
+    return { action: 'block', reason: '메일 계정이 아직 연결되어 있지 않습니다. 감자를 우클릭해 "메일 계정 연결"에서 먼저 연결해야 합니다' }
+  }
+
+  const rawTo = firstArgument(call.args, ['to', 'recipient', 'recipients', 'email', 'address'])
+  const pieces = Array.isArray(rawTo) ? rawTo.map((item) => (typeof item === 'string' ? item : '')) : typeof rawTo === 'string' ? rawTo.split(/[,;\s]+/) : []
+  const to: string[] = []
+  for (const piece of pieces) {
+    const address = piece.trim()
+    if (address === '') continue
+    if (!isEmailAddress(address)) return { action: 'block', reason: `메일 주소가 아닙니다: ${oneLine(address).slice(0, 80)}` }
+    if (!to.some((other) => other.toLowerCase() === address.toLowerCase())) to.push(address)
+  }
+  if (to.length === 0) return { action: 'block', reason: '받는 사람의 메일 주소(to)가 없습니다. 주소는 사용자에게 물어봐야 합니다' }
+  if (to.length > MAIL_MAX_RECIPIENTS) return { action: 'block', reason: `받는 사람이 너무 많습니다 (한 번에 ${MAIL_MAX_RECIPIENTS}명까지)` }
+  if (internet.allowedRecipients.length > 0) {
+    const stray = to.find((address) => {
+      const lower = address.toLowerCase()
+      return !internet.allowedRecipients.some((allowed) => (allowed.startsWith('@') ? lower.endsWith(allowed) : lower === allowed))
+    })
+    if (stray) return { action: 'block', reason: `보낼 수 있도록 정해 둔 주소가 아닙니다: ${stray}` }
+  }
+
+  const subject = oneLine(firstArgument(call.args, ['subject', 'title']))
+  if (subject === '') return { action: 'block', reason: '메일 제목(subject)이 비어 있습니다' }
+  if (subject.length > MAIL_SUBJECT_MAX) return { action: 'block', reason: `메일 제목이 너무 깁니다 (${MAIL_SUBJECT_MAX}자까지)` }
+
+  const rawBody = firstArgument(call.args, ['body', 'content', 'text', 'message'])
+  const body =
+    typeof rawBody === 'string'
+      ? rawBody
+          .replace(/\r\n?/g, '\n')
+          .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/g, '')
+          .trimEnd()
+      : ''
+  if (body.trim() === '') return { action: 'block', reason: '메일 본문(body)이 비어 있습니다' }
+  if (body.length > MAIL_BODY_MAX) return { action: 'block', reason: `메일 본문이 너무 깁니다 (${MAIL_BODY_MAX.toLocaleString('ko-KR')}자까지)` }
+
+  return { action: 'ask', args: { from, to, subject, body } }
+}
+
 /** 도구 호출 한 건을 정책에 비춰 판정한다. 순수 함수(파일시스템 조회 외 부작용 없음). */
 export function evaluateToolCall(call: ToolCall, policy: GuardPolicy, traits?: ToolTraits, home: string = os.homedir()): GuardDecision {
   if (typeof call.name !== 'string' || call.name === '') return { action: 'block', reason: '도구 이름이 없습니다' }
@@ -810,6 +917,9 @@ export function evaluateToolCall(call: ToolCall, policy: GuardPolicy, traits?: T
 
   if (call.name === 'run_shell') return evaluateShell(call, policy, home)
   if (call.name === 'organize_files') return evaluateOrganize(call, policy, home)
+  if (call.name === 'get_weather') return evaluateWeather(call, policy)
+  if (call.name === 'web_search') return evaluateSearch(call, policy)
+  if (call.name === 'send_email') return evaluateEmail(call, policy)
 
   const checked = checkPathArguments(call, policy, home, traits)
   if (!checked.ok) return { action: 'block', reason: checked.reason }

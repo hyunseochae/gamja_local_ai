@@ -11,6 +11,7 @@ import { describeTool } from '@shared/toolLabels'
 import type { AgentEvent, ApprovalRequest, RunEndReason } from '@shared/types'
 import { buildApprovalRequest } from './approvalView'
 import type { AuditLog } from './audit'
+import { groundToolCall } from './grounding'
 import type { Guard, ToolCall } from './guard'
 import type { LlmClient, LlmMessage, LlmTool, LlmToolCall } from './llm'
 import { PoliteStream } from './politeness'
@@ -73,6 +74,9 @@ export function endsWithUnfulfilledIntent(content: string): boolean {
   const sentence = last.split(/(?<=[.!。])\s+/).at(-1) ?? last
   // "~하지 않을게요" 는 하지 않겠다는 말이고, "알겠습니다"·"좋겠습니다" 도 예고가 아니다.
   if (sentence.includes('않')) return false
+  // 사용자에게 무언가를 부탁하며 끝난 말도 예고가 아니다: 대답을 기다려야 한다.
+  // (지역을 되물으며 "…알려주시면 감사하겠습니다." 로 끝낸 답을 떠밀었더니, 모델이 묻지도 않은 서울의 날씨를 지어냈다)
+  if (/(감사하|고맙|부탁드리|바라)겠(습니다|어요)[.!~… ]*$/.test(sentence)) return false
   return /((?<![알좋])겠습니다|(?<![알좋])겠어요|[가-힣]게요)[.!~… ]*$/.test(sentence)
 }
 
@@ -106,23 +110,90 @@ const DEFERRED_MESSAGE =
 const DEFERRED_NUDGE_MESSAGE =
   '(자동 안내) 방금 [보류]된 도구는 아직 실행되지 않았습니다. 위에서 읽은 실제 내용에 맞춰 그 도구를 지금 다시 호출하세요. 설명은 필요 없습니다.'
 
+/**
+ * 이 PC 의 파일을 읽는 것과 한 응답에서 함께 부른 검색에 돌려주는 말.
+ * 실측(qwen2.5:7b): "회의록을 읽고 요약해서 메일로 보내줘" 에 파일 읽기와 함께 "회의록 요약 방법" 을 검색했다.
+ * 파일을 보기도 전에 정한 검색어라 쓸모가 없고, 사용자가 시키지 않은 말이 검색 서비스로 나가며, 일도 두 배로 느려졌다.
+ */
+const DEFERRED_SEARCH_MESSAGE =
+  '[보류] 검색하지 않았습니다. 방금 읽은 내용으로 할 수 있는 일이면 검색 없이 그대로 진행하세요. 거기에 없는 바깥 세상의 사실이 꼭 필요할 때만 다시 검색하세요.'
+
+/** "(자동 안내) …" 로 시작하는 말은 에이전트가 모델에게 끼워 넣은 것이지 사용자의 말이 아니다 */
+const AUTO_NOTE = '(자동 안내)'
+
+/** 메일이 나갔다고 말하는 문장인가 ("…전송되었습니다", "…보내드렸어요"). 하지 않았다는 말("보내지 않았습니다")은 아니다 */
+const SENT_CLAIM = /(보냈|보내졌|보내드렸|보내 드렸|전송했|전송하였|전송되었|전송됐|발송했|발송하였|발송되었|발송됐)(습니다|어요|으며|고|음)/
+const MAIL_REQUEST = /(메일|이메일|e-?mail)/i
+
+/**
+ * 답변이 "메일을 보냈다"고 말하는가.
+ * 실측(qwen2.5:7b): 파일을 읽으면서 함께 부른 send_email 이 [보류]된 뒤, 다시 부르지 않고
+ * "tester@example.com 에 성공적으로 전송되었습니다" 라고 답한 일이 4번 중 2번 있었다 — 메일은 나가지 않았다.
+ * 사용자가 보낸 줄로 믿게 되면 안 되므로, 실제로 나간 메일이 없는데 이런 말로 끝나면 화면에 바로잡는 말을 붙인다.
+ */
+export function claimsMailSent(answer: string): boolean {
+  return answer
+    .split(/(?<=[.!?。])\s+|\n+/)
+    .some((sentence) => SENT_CLAIM.test(sentence) && !/않|못|안 보|실패/.test(sentence))
+}
+
+const MAIL_NOT_SENT_MESSAGE =
+  '메일은 보내지지 않았어요. 감자가 보냈다고 말했지만 실제로 나간 메일은 없습니다. 보내려면 "지금 메일 보내줘"라고 다시 말해 주세요.'
+const MAIL_NOT_SENT_NOTE = `${AUTO_NOTE} 방금 메일을 보냈다고 답했지만 send_email 은 실행되지 않았고, 메일은 나가지 않았습니다. 사용자가 다시 보내 달라고 하면 send_email 을 호출하세요.`
+
+/** 인터넷에서 읽어 오는 도구 (이 PC 의 파일을 읽는 도구와 구별한다) */
+const ONLINE_READS: ReadonlySet<string> = new Set(['web_search', 'get_weather'])
+
 /** 답변이 사용자에게 묻는 말로 끝났는가 (대답을 기다려야 하므로 떠밀지 않는다) */
 function endsWithQuestion(content: string): boolean {
   return /[?？]["'”’)\]]*\s*$/.test(content)
 }
 
-/** 일부 모델은 도구 호출을 본문에 `<tool_call>{...}</tool_call>` 로 적는다. 그것도 호출로 인정한다. */
-function extractInlineToolCalls(content: string): LlmToolCall[] {
-  const calls: LlmToolCall[] = []
-  for (const match of content.matchAll(/<tool_call>\s*([\s\S]*?)\s*<\/tool_call>/g)) {
+const CLOSING_TAG = '</tool_call>'
+
+/** text 의 끝에 놓인 JSON 객체를 찾는다: 여는 중괄호를 앞에서부터 하나씩 시도해 처음으로 읽히는 것 */
+function trailingJson(text: string): { start: number; value: unknown } | null {
+  const end = text.trimEnd().length
+  if (text[end - 1] !== '}') return null
+  for (let start = text.indexOf('{'); start !== -1 && start < end; start = text.indexOf('{', start + 1)) {
     try {
-      const parsed = JSON.parse(match[1]) as { name?: unknown; arguments?: unknown }
-      if (typeof parsed.name === 'string') calls.push({ name: parsed.name, arguments: parsed.arguments ?? {} })
+      return { start, value: JSON.parse(text.slice(start, end)) }
     } catch {
-      // JSON 이 아니면 무시
+      // 더 안쪽의 중괄호에서 다시 시도한다
     }
   }
-  return calls
+  return null
+}
+
+/**
+ * 일부 모델은 도구 호출을 본문에 `<tool_call>{...}</tool_call>` 로 적는다. 그것도 호출로 인정한다.
+ *
+ * qwen2.5:7b 는 여는 태그 자리에 엉뚱한 낱말을 내기도 한다 — "내일 부산에 비 와?" 에 5번 중 5번
+ * `portlet\n{"name": "get_weather", …}\n</tool_call>` 이라고 답했다. 그래서 여는 태그가 없어도,
+ * 닫는 태그 바로 앞의 JSON 이 { name, arguments } 꼴이면 호출로 읽는다.
+ *
+ * rest 는 호출을 적은 부분을 뺀 나머지 글이다 (화면과 대화 기록에는 이것만 남긴다).
+ */
+export function extractInlineToolCalls(content: string): { calls: LlmToolCall[]; rest: string } {
+  const calls: LlmToolCall[] = []
+  const kept: string[] = []
+  let cursor = 0
+  for (let close = content.indexOf(CLOSING_TAG); close !== -1; close = content.indexOf(CLOSING_TAG, cursor)) {
+    const segment = content.slice(cursor, close)
+    cursor = close + CLOSING_TAG.length
+    const found = trailingJson(segment)
+    const parsed = (found?.value ?? null) as { name?: unknown; arguments?: unknown } | null
+    if (!found || parsed === null || typeof parsed !== 'object' || typeof parsed.name !== 'string') {
+      kept.push(segment + CLOSING_TAG)
+      continue
+    }
+    calls.push({ name: parsed.name, arguments: parsed.arguments ?? {} })
+    const before = segment.slice(0, found.start)
+    // 여는 태그가 있으면 그것만, 없으면 그 자리에 잘못 나온 낱말(JSON 바로 앞의 한 덩어리)을 걷어 낸다
+    kept.push(/<tool_call>\s*$/.test(before) ? before.replace(/<tool_call>\s*$/, '') : before.replace(/\S*\s*$/, ''))
+  }
+  kept.push(content.slice(cursor))
+  return { calls, rest: calls.length > 0 ? kept.join('').replace(/\n{3,}/g, '\n\n').trim() : content }
 }
 
 export class Agent {
@@ -180,6 +251,11 @@ export class Agent {
       let nudges = 0
       /** 읽기와 함께 불려서 미뤄 둔 쓰기가 아직 다시 불리지 않았다 */
       let deferredWrite = false
+      /** 이 실행에서 메일을 보내려 했는가 / 실제로 나갔는가 (보내지 않고 보냈다고 말하는 답을 가려내는 데 쓴다) */
+      let mailAttempted = false
+      let mailSent = false
+      /** 이 실행에서 감자가 한 말 전부 */
+      let spoken = ''
       let finished = false
       for (let iteration = 0; iteration < maxToolIterations && !finished; iteration++) {
         signal.throwIfAborted()
@@ -229,7 +305,14 @@ export class Agent {
           throw new ResponseCutError()
         }
 
-        const calls = (requested.length > 0 ? requested : extractInlineToolCalls(raw)).map(normalizeCall)
+        // 모델이 본문에 적어 넣은 도구 호출: 호출로 읽고, 그 글은 화면과 기록에서 걷어 낸다
+        const inline = requested.length > 0 ? null : extractInlineToolCalls(raw)
+        if (inline && inline.calls.length > 0) {
+          content = inline.rest
+          if (started) emit({ type: 'assistant-replace', runId, messageId, text: content })
+        }
+        const calls = (inline ? inline.calls : requested).map(normalizeCall)
+        spoken += `${content}\n`
         remember({
           role: 'assistant',
           content,
@@ -255,16 +338,24 @@ export class Agent {
         }
         // 같은 응답에서 무언가를 읽었다면, 그 뒤의 쓰기 호출은 결과를 본 다음 턴으로 미룬다.
         let readInThisTurn = false
+        // 이 응답이 이 PC 의 파일·폴더를 읽는다면, 함께 부른 검색도 그 내용을 본 다음 턴으로 미룬다.
+        const readsLocal = calls.some((call) => tools.traitsOf(call.name)?.readOnly === true && !ONLINE_READS.has(call.name))
         for (const call of calls) {
           signal.throwIfAborted()
           const traits = tools.traitsOf(call.name)
+          if (call.name === 'send_email') mailAttempted = true
           if (readInThisTurn && traits && !traits.readOnly) {
             remember({ role: 'tool', content: DEFERRED_MESSAGE, tool_name: call.name })
             deferredWrite = true
             continue
           }
+          if (readsLocal && call.name === 'web_search' && traits) {
+            remember({ role: 'tool', content: DEFERRED_SEARCH_MESSAGE, tool_name: call.name })
+            continue
+          }
           const result = await this.handleToolCall(runId, `${runId}:t${callCount++}`, call, signal)
           remember({ role: 'tool', content: result, tool_name: call.name })
+          if (call.name === 'send_email' && !/^\[(오류|차단됨|거절됨)\]/.test(result)) mailSent = true
           if (traits?.readOnly) readInThisTurn = true
           else deferredWrite = false
         }
@@ -273,6 +364,10 @@ export class Agent {
       if (!finished) {
         reason = 'max-iterations'
         message = `도구를 ${maxToolIterations}번 연달아 써서 여기서 잠깐 멈췄어요. 이어서 하려면 "계속해줘"라고 말해 주세요.`
+      } else if (!mailSent && (mailAttempted || MAIL_REQUEST.test(userText)) && tools.traitsOf('send_email') && claimsMailSent(spoken)) {
+        // 나간 메일이 없는데 보냈다고 말했다: 화면에서 바로잡고, 다음 대화에서 모델도 알 수 있게 기록에 남긴다
+        message = MAIL_NOT_SENT_MESSAGE
+        remember({ role: 'user', content: MAIL_NOT_SENT_NOTE })
       }
     } catch (error) {
       if (signal.aborted) {
@@ -296,6 +391,9 @@ export class Agent {
   /** 도구 호출 한 건: 가드 → (승인 대기) → 실행 → 감사 로그. 모델에게 돌려줄 결과 문자열을 반환한다. */
   private async handleToolCall(runId: string, callId: string, call: ToolCall, signal: AbortSignal): Promise<string> {
     const { emit, guard, tools, audit, requestApproval, home } = this.options
+    // 사용자가 채팅에서 한 말. 모델이 지어낸 값(말하지 않은 지역, 알려 준 적 없는 메일 주소)을 가려내는 데 쓴다
+    const said = this.history.filter((item) => item.role === 'user' && !item.content.startsWith(AUTO_NOTE)).map((item) => item.content)
+    call = groundToolCall(call, said)
     // 가드가 경로를 정규화하면(상대 경로 → 절대 경로) 그 인자로 다시 설명을 만든다.
     let description = describeTool(call.name, call.args)
     const base = (): { runId: string; callId: string; tool: string; kind: typeof description.kind; label: string } => ({
@@ -324,7 +422,7 @@ export class Agent {
         description = describeTool(call.name, args)
         emit({ type: 'tool-start', ...base(), status: 'awaiting' })
         emit({ type: 'status', runId, text: '허락을 기다리는 중...' })
-        requestApproval(buildApprovalRequest(requestId, callId, call.name, args, home))
+        requestApproval(buildApprovalRequest(requestId, callId, call.name, args, home, said))
       }
     })
 

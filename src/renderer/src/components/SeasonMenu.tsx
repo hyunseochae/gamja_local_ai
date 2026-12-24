@@ -1,5 +1,5 @@
 import { motion } from 'framer-motion'
-import { Check, LocateFixed, Minus, PencilLine, Plus, Power, Sparkles, SquarePen } from 'lucide-react'
+import { Check, LocateFixed, Mail, Minus, PencilLine, Plus, Power, Sparkles, SquarePen } from 'lucide-react'
 import { POTATO_SCALE_MAX, POTATO_SCALE_MIN } from '@shared/layout'
 import { SEASONS, type Season, type SeasonOverride } from '@shared/types'
 import { potatoImage, resolveSeason, SEASON_ICON, SEASON_LABEL, SEASON_OUTFIT } from '../utils/season'
@@ -51,6 +51,10 @@ interface SeasonMenuProps {
   onNewChat: () => void
   /** 부르는 이름을 다시 정한다 */
   onRename: () => void
+  /** 연결된 메일 주소. 연결되지 않았으면 빈 문자열, 메일 도구가 꺼져 있으면 null (항목을 숨긴다) */
+  mailAddress: string | null
+  /** 메일 계정을 연결하거나 바꾼다 */
+  onMailSetup: () => void
   onQuit: () => void
   onClose: () => void
 }
@@ -74,6 +78,8 @@ export function SeasonMenu({
   onResetPosition,
   onNewChat,
   onRename,
+  mailAddress,
+  onMailSetup,
   onQuit,
   onClose
 }: SeasonMenuProps): React.JSX.Element {
@@ -198,6 +204,21 @@ export function SeasonMenu({
         >
           <PencilLine size={14} />
           부르는 이름 바꾸기
+        </button>
+      )}
+      {mailAddress !== null && (
+        <button
+          type="button"
+          role="menuitem"
+          title={mailAddress === '' ? '감자가 메일을 보낼 계정을 연결해요' : `지금은 ${mailAddress} 로 보내요`}
+          onClick={() => {
+            onMailSetup()
+            onClose()
+          }}
+          className={MENU_ITEM}
+        >
+          <Mail size={14} />
+          {mailAddress === '' ? '메일 계정 연결' : '메일 계정 바꾸기'}
         </button>
       )}
       <button

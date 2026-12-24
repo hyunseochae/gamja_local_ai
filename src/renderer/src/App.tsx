@@ -9,6 +9,7 @@ import {
   type OverlayLayout,
   type PotatoSize
 } from '@shared/layout'
+import { NO_MAIL_ACCOUNT, type MailAccountView } from '@shared/mail'
 import type { Bootstrap, Health, OverlayState, SeasonOverride } from '@shared/types'
 import { callName } from '@shared/userName'
 import { ChatPopup, chatPanelInsets } from './components/ChatPopup'
@@ -73,6 +74,10 @@ export default function App(): React.JSX.Element {
   calledAsRef.current = calledAs
   const nameAsk = bootstrap === null ? null : userName === '' ? 'first' : renaming ? 'rename' : null
 
+  // 감자가 메일을 보낼 때 쓰는 계정. 메뉴의 "메일 계정 연결"을 고르면 채팅창에 입력 칸이 뜬다.
+  const [mail, setMail] = useState<MailAccountView>(NO_MAIL_ACCOUNT)
+  const [mailSetup, setMailSetup] = useState(false)
+
   const [open, setOpen] = useState(false)
   const [menu, setMenu] = useState<{ anchor: MenuAnchor; placement: MenuPlacement } | null>(null)
   const toggleMenu = (anchor: MenuAnchor): void => setMenu((current) => (current ? null : { anchor, placement: placeMenu(anchor, layout, potato) }))
@@ -113,6 +118,7 @@ export default function App(): React.JSX.Element {
       setSeasonOverride(value.seasonOverride)
       setOverlay(value.overlay)
       setUserName(value.userName)
+      setMail(value.mail)
     })
     const hello = window.setTimeout(() => {
       if (openRef.current) return
@@ -132,6 +138,9 @@ export default function App(): React.JSX.Element {
         if (command.type === 'open-chat') setOpen(true)
         else if (command.type === 'ask-name') {
           setRenaming(true)
+          setOpen(true)
+        } else if (command.type === 'mail-setup') {
+          setMailSetup(true)
           setOpen(true)
         } else if (command.type === 'season-changed') setSeasonOverride(command.seasonOverride)
         else if (command.type === 'overlay-changed') {
@@ -268,6 +277,13 @@ export default function App(): React.JSX.Element {
             nameAsk={nameAsk}
             onAnswerName={answerName}
             onCancelRename={() => setRenaming(false)}
+            mailSetup={mailSetup}
+            mail={mail}
+            onMailDone={(account) => {
+              setMail(account)
+              setMailSetup(false)
+            }}
+            onMailCancel={() => setMailSetup(false)}
             health={health}
             checkingHealth={checkingHealth}
             onRecheck={() => void checkHealth()}
@@ -325,6 +341,11 @@ export default function App(): React.JSX.Element {
             onNewChat={agent.reset}
             onRename={() => {
               setRenaming(true)
+              setOpen(true)
+            }}
+            mailAddress={bootstrap?.internet.email ? mail.address : null}
+            onMailSetup={() => {
+              setMailSetup(true)
               setOpen(true)
             }}
             onQuit={() => window.potato.quit()}

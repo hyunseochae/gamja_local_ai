@@ -7,9 +7,11 @@ import os from 'node:os'
 import { load } from 'js-yaml'
 import { z } from 'zod'
 import { POTATO_SCALE_DEFAULT, POTATO_SCALE_MAX, POTATO_SCALE_MIN } from '@shared/layout'
+import { isEmailAddress } from '@shared/mail'
 import type { SeasonOverride } from '@shared/types'
 import { sanitizeUserName } from '@shared/userName'
 import { DEFAULT_READ_BLOCKED, isPathAllowed, normalizeAllowedDirectories, normalizeReadBlocked } from './guard'
+import { SEARCH_RESULTS_DEFAULT, SEARCH_RESULTS_MAX } from './webSearch'
 
 export const DEFAULT_REQUIRE_APPROVAL = ['write_file', 'edit_file', 'append_file', 'copy_file', 'move_file', 'delete_file', 'run_shell']
 
@@ -121,6 +123,38 @@ export const ConfigSchema = z.object({
       blockedCommands: z.array(z.string()).default(DEFAULT_BLOCKED_COMMANDS)
     })
     .prefault({}),
+  /**
+   * 인터넷을 쓰는 도구. 모델과 파일 도구는 이 PC 안에서만 돌고, 밖으로 나가는 것은 이 셋뿐이다.
+   * 기본값은 모두 꺼짐이다: 설정 파일에 켠다고 적어야만 밖으로 나가는 요청이 생긴다.
+   * 메일 계정(주소·비밀번호)은 여기에 적지 않는다 — 감자 메뉴의 "메일 계정 연결"로 넣고, 사용자 데이터 폴더에 암호화해 둔다.
+   */
+  internet: z
+    .object({
+      weather: z
+        .object({
+          enabled: z.boolean().default(false),
+          /** 지역을 말하지 않고 날씨를 물었을 때 쓰는 곳. 비워 두면 감자가 되묻는다 */
+          defaultPlace: z.string().max(60).default('')
+        })
+        .prefault({}),
+      search: z
+        .object({
+          enabled: z.boolean().default(false),
+          provider: z.enum(['duckduckgo']).default('duckduckgo'),
+          maxResults: z.number().int().min(1).max(SEARCH_RESULTS_MAX).default(SEARCH_RESULTS_DEFAULT),
+          /** 검색 지역·언어 (DuckDuckGo 의 kl 값). 예: kr-kr, us-en */
+          region: z.string().regex(/^[a-z]{2}-[a-z]{2}$/).default('kr-kr')
+        })
+        .prefault({}),
+      email: z
+        .object({
+          enabled: z.boolean().default(false),
+          /** 비어 있지 않으면 여기 적힌 주소·도메인("@example.com")에게만 보낼 수 있다 */
+          allowedRecipients: z.array(z.string()).default([])
+        })
+        .prefault({})
+    })
+    .prefault({}),
   mcpServers: z.record(z.string(), McpServerSchema).default(DEFAULT_MCP_SERVERS)
 })
 
@@ -153,6 +187,11 @@ export function parseConfig(raw: unknown, home: string = os.homedir()): AppConfi
     const stray = security.outputDirectories.find((dir) => !isPathAllowed(dir, security.allowedDirectories))
     if (stray) throw new Error(`security.outputDirectories: ${stray} 은(는) allowedDirectories 안에 있어야 합니다`)
   }
+  const { email } = config.internet
+  email.allowedRecipients = email.allowedRecipients.map((entry) => entry.trim().toLowerCase()).filter((entry) => entry !== '')
+  const odd = email.allowedRecipients.find((entry) => !isEmailAddress(entry.startsWith('@') ? `a${entry}` : entry))
+  if (odd !== undefined) throw new Error(`internet.email.allowedRecipients: "${odd}" 은(는) 메일 주소나 "@도메인" 꼴이 아닙니다`)
+  config.internet.weather.defaultPlace = config.internet.weather.defaultPlace.replace(/\s+/g, ' ').trim()
   return config
 }
 

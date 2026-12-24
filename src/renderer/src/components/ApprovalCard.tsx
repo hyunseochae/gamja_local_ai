@@ -26,6 +26,18 @@ function Detail({ detail }: { detail: ApprovalDetail }): React.JSX.Element {
           </pre>
         </div>
       )
+    case 'text':
+      return (
+        <div>
+          <div className="mb-1 flex items-baseline justify-between text-[11px] text-ink-3">
+            <span>{detail.label}</span>
+            {detail.note && <span>{detail.note}</span>}
+          </div>
+          <pre className="selectable thin-scroll m-0 max-h-[168px] overflow-auto whitespace-pre-wrap break-words rounded-[9px] border border-line bg-paper-2 px-2.5 py-2 font-sans text-[12px] leading-[1.55] text-ink">
+            {detail.value === '' ? '(빈 내용)' : detail.value}
+          </pre>
+        </div>
+      )
     case 'diff':
       return (
         <div>

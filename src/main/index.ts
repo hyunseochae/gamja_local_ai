@@ -1,7 +1,8 @@
 /**
  * 앱 진입점 — 화면 우측 하단에 투명 오버레이 창을 띄우고, 에이전트(Ollama + MCP + 가드)를 조립한다.
  */
-import { app, BrowserWindow, Menu, Tray, nativeImage, net, protocol, screen, session, shell } from 'electron'
+import { app, BrowserWindow, Menu, Tray, nativeImage, net, protocol, safeStorage, screen, session, shell } from 'electron'
+import { createTransport } from 'nodemailer'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -27,12 +28,16 @@ import { Agent } from './agent'
 import { AuditLog } from './audit'
 import { loadConfig, writeSeasonOverride, writeUiSetting, writeUserName } from './config'
 import { Guard, isInside } from './guard'
+import { createHttp } from './internet'
 import { registerIpc } from './ipc'
 import { OllamaClient } from './llm'
+import { MailAccountStore } from './mail'
 import { McpManager } from './mcpManager'
 import { WindowPlacement } from './placement'
 import { buildSystemPrompt } from './prompt'
 import { createBuiltinTools, ToolRegistry } from './tools'
+import { getWeather } from './weather'
+import { SEARCH_PROVIDERS, webSearch } from './webSearch'
 
 /** 트레이 메뉴에서 고를 수 있는 감자 크기 */
 const TRAY_SCALES: [number, string][] = [
@@ -141,7 +146,10 @@ function createWindow(): BrowserWindow {
   return window
 }
 
-/** 로컬 전용 원칙: Renderer 는 이 PC 밖으로 어떤 요청도 보내지 못한다. */
+/**
+ * 로컬 전용 원칙: Renderer 는 이 PC 밖으로 어떤 요청도 보내지 못한다.
+ * (인터넷 도구의 요청은 Main 이 internet.ts · mail.ts 에 적힌 곳으로만 보낸다)
+ */
 function lockDownNetwork(): void {
   session.defaultSession.setPermissionRequestHandler((_contents, _permission, callback) => callback(false))
   session.defaultSession.webRequest.onBeforeRequest({ urls: ['http://*/*', 'https://*/*', 'ws://*/*', 'wss://*/*'] }, (details, callback) => {
@@ -183,6 +191,29 @@ function start(): void {
     }
   }
 
+  // 인터넷을 쓰는 도구 (날씨 · 검색 · 메일). 밖으로 나가는 요청은 이 셋이 internet.ts · mail.ts 에 적힌 곳으로 보내는 것뿐이다.
+  const internet = {
+    weather: config.internet.weather.enabled,
+    search: config.internet.search.enabled,
+    email: config.internet.email.enabled
+  }
+  // 어떤 프로그램의 요청인지 숨기지 않고 밝힌다 (공개 서비스들의 사용 규칙)
+  const http = createHttp({ userAgent: `PotatoDesk/${app.getVersion()} (local desktop assistant)` })
+  const searchProvider = SEARCH_PROVIDERS[config.internet.search.provider](http, config.internet.search.region)
+  // 메일 계정은 사용자 데이터 폴더에, 비밀번호는 운영체제의 보관소로 암호화해서 둔다 (config.yaml 에는 적지 않는다)
+  const mail = new MailAccountStore(
+    path.join(app.getPath('userData'), 'mail-account.json'),
+    {
+      available: () => safeStorage.isEncryptionAvailable(),
+      encrypt: (plain) => safeStorage.encryptString(plain),
+      decrypt: (data) => safeStorage.decryptString(data)
+    },
+    (options) => {
+      const transport = createTransport(options)
+      return { verify: () => transport.verify(), sendMail: (message) => transport.sendMail(message), close: () => transport.close() }
+    }
+  )
+
   const logDir = process.env.POTATODESK_LOG_DIR || (isDev ? path.join(appRoot, 'logs') : path.join(app.getPath('userData'), 'logs'))
   const audit = new AuditLog(path.join(logDir, 'audit.log'))
   const guard = new Guard(
@@ -192,7 +223,13 @@ function start(): void {
       readEverywhere,
       readBlocked: config.security.readBlockedPaths,
       requireApprovalFor: config.security.requireApprovalFor,
-      blockedCommands: config.security.blockedCommands
+      blockedCommands: config.security.blockedCommands,
+      internet: {
+        ...internet,
+        defaultPlace: config.internet.weather.defaultPlace,
+        mailSender: () => mail.sender(),
+        allowedRecipients: config.internet.email.allowedRecipients
+      }
     },
     home
   )
@@ -212,7 +249,12 @@ function start(): void {
       allowedDirectories,
       outputDirectories,
       canRead: (target) => guard.canRead(target),
-      trash: (target) => shell.trashItem(target)
+      trash: (target) => shell.trashItem(target),
+      internet: {
+        weather: internet.weather ? (place, days, signal) => getWeather(place, days, http, signal) : undefined,
+        search: internet.search ? (query, signal) => webSearch(query, searchProvider, config.internet.search.maxResults, signal) : undefined,
+        email: internet.email ? (message, signal) => mail.send(message, signal) : undefined
+      }
     })
   )
   const llm = new OllamaClient({
@@ -255,6 +297,7 @@ function start(): void {
         readEverywhere,
         knownFolders,
         userName,
+        internet,
         platform: process.platform,
         now: new Date()
       }),
@@ -300,6 +343,12 @@ function start(): void {
   const askName = (): void => {
     openChat()
     send(IPC.command, { type: 'ask-name' })
+  }
+
+  /** 메일 계정을 연결하거나 바꾼다: 채팅을 열고 입력 칸을 보여 준다 */
+  const setupMail = (): void => {
+    openChat()
+    send(IPC.command, { type: 'mail-setup' })
   }
 
   const quit = (): void => {
@@ -349,6 +398,7 @@ function start(): void {
         },
         { label: '감자를 원래 자리로', enabled: placement.state.moved, click: () => placement.resetPosition() },
         { label: '부르는 이름 바꾸기', click: askName },
+        { label: mail.view().connected ? '메일 계정 바꾸기' : '메일 계정 연결', visible: internet.email, click: setupMail },
         { type: 'separator' },
         { label: '설정 파일 열기', enabled: loaded.path !== null, click: () => loaded.path && void shell.openPath(loaded.path) },
         { label: '감사 로그 폴더 열기', click: () => (fs.mkdirSync(logDir, { recursive: true }), void shell.openPath(logDir)) },
@@ -375,11 +425,23 @@ function start(): void {
       allowedDirectories,
       outputDirectories,
       readEverywhere,
+      internet,
+      mail: mail.view(),
       configPath: loaded.path,
       configError: loaded.error
     }),
     setSeasonOverride,
     setUserName,
+    connectMail: async (request) => {
+      const result = await mail.connect(request)
+      refreshTray()
+      return result
+    },
+    disconnectMail: () => {
+      const view = mail.disconnect()
+      refreshTray()
+      return view
+    },
     placement,
     quit
   })

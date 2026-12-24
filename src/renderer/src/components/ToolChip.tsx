@@ -2,14 +2,17 @@ import {
   Ban,
   Check,
   ChevronRight,
+  CloudSun,
   Copy,
   FileText,
   FolderInput,
   FolderOpen,
   FolderPlus,
+  Globe,
   Hourglass,
   Info,
   LoaderCircle,
+  Mail,
   PencilLine,
   Search,
   ShieldX,
@@ -34,6 +37,9 @@ export const TOOL_ICON: Record<ToolKind, LucideIcon> = {
   search: Search,
   info: Info,
   shell: Terminal,
+  weather: CloudSun,
+  web: Globe,
+  mail: Mail,
   other: Wrench
 }
 

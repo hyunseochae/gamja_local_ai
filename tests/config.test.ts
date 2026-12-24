@@ -57,6 +57,42 @@ describe('config.yaml', () => {
   })
 })
 
+describe('인터넷 도구 설정', () => {
+  it('기본값은 좁다: 적지 않으면 날씨 · 검색 · 메일 모두 꺼져 있다', () => {
+    const { internet } = parseConfig({}, dir)
+    expect(internet.weather).toEqual({ enabled: false, defaultPlace: '' })
+    expect(internet.search).toEqual({ enabled: false, provider: 'duckduckgo', maxResults: 5, region: 'kr-kr' })
+    expect(internet.email).toEqual({ enabled: false, allowedRecipients: [] })
+  })
+
+  it('켠 것만 켜지고, 값은 다듬어진다', () => {
+    const { internet } = parseConfig(
+      { internet: { weather: { enabled: true, defaultPlace: '  서울   강남구 ' }, email: { enabled: true, allowedRecipients: [' Me@Example.com ', '@Team.example.com', ''] } } },
+      dir
+    )
+    expect(internet.weather).toEqual({ enabled: true, defaultPlace: '서울 강남구' })
+    expect(internet.search.enabled).toBe(false)
+    expect(internet.email).toEqual({ enabled: true, allowedRecipients: ['me@example.com', '@team.example.com'] })
+  })
+
+  it('이상한 값은 거부한다', () => {
+    expect(() => parseConfig({ internet: { search: { provider: 'somewhere-else' } } }, dir)).toThrow()
+    expect(() => parseConfig({ internet: { search: { maxResults: 100 } } }, dir)).toThrow()
+    expect(() => parseConfig({ internet: { search: { region: 'https://evil.example' } } }, dir)).toThrow()
+    expect(() => parseConfig({ internet: { weather: { defaultPlace: '가'.repeat(61) } } }, dir)).toThrow()
+    expect(() => parseConfig({ internet: { email: { allowedRecipients: ['누구나'] } } }, dir)).toThrow(/allowedRecipients/)
+    expect(() => parseConfig({ internet: { email: { allowedRecipients: ['@'] } } }, dir)).toThrow(/allowedRecipients/)
+  })
+
+  it('이 저장소의 config.yaml 은 올바르고, 메일 계정을 담고 있지 않다', () => {
+    const file = path.resolve(__dirname, '..', 'config.yaml')
+    const loaded = loadConfig(file, dir)
+    expect(loaded.error).toBeUndefined()
+    expect(loaded.config.internet).toMatchObject({ weather: { enabled: true }, search: { enabled: true, provider: 'duckduckgo' }, email: { enabled: true } })
+    expect(fs.readFileSync(file, 'utf8')).not.toMatch(/password|비밀번호\s*:/i)
+  })
+})
+
 describe('읽기 · 새 파일 범위 설정', () => {
   it('기본값은 좁다: 읽기도 허용 폴더 안에서만, 새 파일도 허용 폴더 어디든', () => {
     const { security } = parseConfig({}, dir)

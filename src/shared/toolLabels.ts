@@ -124,6 +124,19 @@ export function describeTool(name: string, args: Readonly<Record<string, unknown
       return { kind: 'delete', title: '휴지통으로 보내기', label: `${file} 휴지통으로 보내기`, progress: `${file} 휴지통으로 보내는 중...` }
     case 'run_shell':
       return { kind: 'shell', title: '명령 실행', label: clip(text(args.command, '명령 실행'), 44), progress: '명령 실행하는 중...' }
+    case 'get_weather': {
+      const place = clip(text(args.place, ''), 18)
+      return { kind: 'weather', title: '날씨 알아보기', label: place ? `${place} 날씨 알아보기` : '날씨 알아보기', progress: place ? `${place} 날씨 알아보는 중...` : '날씨 알아보는 중...' }
+    }
+    case 'web_search': {
+      const query = clip(text(args.query, ''), 30)
+      return { kind: 'web', title: '인터넷 검색', label: query ? `"${query}" 검색` : '인터넷 검색', progress: '인터넷에서 찾는 중...' }
+    }
+    case 'send_email': {
+      const to = Array.isArray(args.to) ? args.to.map(String) : typeof args.to === 'string' ? [args.to] : []
+      const who = to.length === 0 ? '' : clip(to[0], 26) + (to.length > 1 ? ` 외 ${to.length - 1}명` : '')
+      return { kind: 'mail', title: '메일 보내기', label: who ? `${who}에게 메일 보내기` : '메일 보내기', progress: '메일 보내는 중...' }
+    }
     default:
       return { kind: 'other', title: name, label: name, progress: `${name} 실행하는 중...` }
   }

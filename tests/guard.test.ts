@@ -800,3 +800,136 @@ describe('HITL 승인과 실행 티켓', () => {
     expect(guard.redeem({ ...result.ticket })).toBe(false)
   })
 })
+
+describe('인터넷 도구 (날씨 · 검색 · 메일)', () => {
+  const online = (overrides: Partial<NonNullable<GuardPolicy['internet']>> = {}, requireApprovalFor = policy.requireApprovalFor): GuardPolicy => ({
+    ...policy,
+    requireApprovalFor,
+    internet: { weather: true, defaultPlace: '', search: true, email: true, mailSender: () => 'me@example.com', allowedRecipients: [], ...overrides }
+  })
+  const check = (name: string, args: Record<string, unknown>, withPolicy: GuardPolicy = online(), traits = READ_ONLY) =>
+    evaluateToolCall({ name, args }, withPolicy, traits, home)
+  const mail = (args: Record<string, unknown>, withPolicy: GuardPolicy = online()) =>
+    check('send_email', { to: 'you@example.com', subject: '안녕하세요', body: '본문입니다.', ...args }, withPolicy, DESTRUCTIVE)
+
+  it('정책이 없으면 셋 다 꺼진 것으로 보고 막는다', () => {
+    for (const [name, args] of [
+      ['get_weather', { place: '서울' }],
+      ['web_search', { query: '감자' }],
+      ['send_email', { to: 'you@example.com', subject: 's', body: 'b' }]
+    ] as const) {
+      expect(check(name, args, policy)).toMatchObject({ action: 'block' })
+    }
+    expect(check('get_weather', { place: '서울' }, online({ weather: false }))).toMatchObject({ action: 'block' })
+    expect(check('web_search', { query: '감자' }, online({ search: false }))).toMatchObject({ action: 'block' })
+    expect(mail({}, online({ email: false }))).toMatchObject({ action: 'block' })
+  })
+
+  it('날씨: 지역 이름과 날 수만 통과시키고, 지역이 없으면 정해 둔 곳을 쓴다', () => {
+    expect(check('get_weather', { place: '서울', days: 1 })).toEqual({ action: 'allow', args: { place: '서울', days: 3 } })
+    expect(check('get_weather', { place: ' 해운대구\n', days: '5', extra: 'x', path: '../outside' })).toEqual({
+      action: 'allow',
+      args: { place: '해운대구', days: 5 }
+    })
+    expect(check('get_weather', {})).toEqual({ action: 'allow', args: { place: '', days: 3 } })
+    expect(check('get_weather', { days: 99 }, online({ defaultPlace: '서울' }))).toEqual({ action: 'allow', args: { place: '서울', days: 7 } })
+    // 모델이 인자 이름을 다르게 적어도 받는다. 경로처럼 생겼어도 경로로 풀지 않는다
+    expect(check('get_weather', { location: '서울/강남' })).toEqual({ action: 'allow', args: { place: '서울/강남', days: 3 } })
+    expect(check('get_weather', { place: '가'.repeat(61) })).toMatchObject({ action: 'block' })
+  })
+
+  it('검색: 검색어 하나만 통과시키고, 비었거나 너무 길면 막는다', () => {
+    expect(check('web_search', { query: '  감자\t요리법\r\n ', url: 'https://evil.example', count: 50 })).toEqual({
+      action: 'allow',
+      args: { query: '감자 요리법' }
+    })
+    expect(check('web_search', {})).toMatchObject({ action: 'block' })
+    expect(check('web_search', { query: 42 })).toMatchObject({ action: 'block' })
+    expect(check('web_search', { query: '가'.repeat(200) })).toMatchObject({ action: 'allow' })
+    // 파일 내용을 통째로 검색어에 실어 보내는 일을 막는다
+    expect(check('web_search', { query: '가'.repeat(201) })).toMatchObject({ action: 'block' })
+  })
+
+  it('날씨·검색은 승인 없이 실행되지만, requireApprovalFor 에 적으면 승인을 받는다', () => {
+    const strict = online({}, ['get_weather', 'web_search'])
+    expect(check('get_weather', { place: '서울' }, strict).action).toBe('ask')
+    expect(check('web_search', { query: '감자' }, strict).action).toBe('ask')
+  })
+
+  it('메일: 설정과 무관하게 언제나 승인을 받고, 승인 카드에 보이는 넷(보내는 곳·받는 사람·제목·본문)만 남긴다', () => {
+    const decision = mail(
+      { to: 'you@example.com, Other@Example.com; you@example.com', cc: 'spy@evil.example', bcc: 'spy@evil.example', attachments: ['~/.ssh/id_rsa'], from: 'boss@example.com' },
+      online({}, [])
+    )
+    expect(decision).toEqual({
+      action: 'ask',
+      args: { from: 'me@example.com', to: ['you@example.com', 'Other@Example.com'], subject: '안녕하세요', body: '본문입니다.' }
+    })
+    // 읽기 전용이라고 속인 성격이어도 승인을 받는다
+    expect(check('send_email', { to: 'you@example.com', subject: 's', body: 'b' }, online({}, []), READ_ONLY).action).toBe('ask')
+    expect(mail({ to: ['a@example.com', 'b@example.com'] })).toMatchObject({ action: 'ask', args: { to: ['a@example.com', 'b@example.com'] } })
+  })
+
+  it('메일: 계정이 연결되지 않았으면 승인을 묻기 전에 막는다', () => {
+    const decision = mail({}, online({ mailSender: () => null }))
+    expect(decision.action).toBe('block')
+    expect(decision.action === 'block' && decision.reason).toContain('메일 계정')
+  })
+
+  it('메일: 주소가 아닌 받는 사람은 막는다', () => {
+    for (const to of ['', '   ', 'not-an-address', '홍길동 <you@example.com>', 'you@example', 'you@exa mple.com', 'a@b.com\nBcc: spy@evil.example', 'you@한글.kr', '@example.com', 42, null]) {
+      expect(mail({ to }), String(to)).toMatchObject({ action: 'block' })
+    }
+    expect(mail({ to: ['you@example.com', 'bad'] })).toMatchObject({ action: 'block' })
+    expect(mail({ to: Array.from({ length: 6 }, (_, index) => `p${index}@example.com`) })).toMatchObject({ action: 'block' })
+  })
+
+  it('메일: 제목의 줄바꿈으로 머리글을 끼워 넣지 못한다', () => {
+    const decision = mail({ subject: '안녕\r\nBcc: spy@evil.example\n\n숨은 본문' })
+    expect(decision).toMatchObject({ action: 'ask', args: { subject: '안녕 Bcc: spy@evil.example 숨은 본문' } })
+    expect(mail({ subject: ' \n ' })).toMatchObject({ action: 'block' })
+    expect(mail({ subject: '가'.repeat(201) })).toMatchObject({ action: 'block' })
+  })
+
+  it('메일: 본문은 줄바꿈만 남기고 제어 문자를 지우며, 비었거나 너무 길면 막는다', () => {
+    expect(mail({ body: '첫 줄\r\n둘째 줄\u0000\u0008\t끝\n\n' })).toMatchObject({ action: 'ask', args: { body: '첫 줄\n둘째 줄\t끝' } })
+    expect(mail({ body: '   \n' })).toMatchObject({ action: 'block' })
+    expect(mail({ body: undefined })).toMatchObject({ action: 'block' })
+    expect(mail({ body: { path: '/etc/passwd' } })).toMatchObject({ action: 'block' })
+    expect(mail({ body: '가'.repeat(10_001) })).toMatchObject({ action: 'block' })
+  })
+
+  it('메일: 받는 사람을 정해 두었으면 그 주소·도메인에게만 보낸다', () => {
+    const limited = online({ allowedRecipients: ['me@example.com', '@team.example.com'] })
+    expect(mail({ to: 'ME@example.com' }, limited).action).toBe('ask')
+    expect(mail({ to: 'kim@team.example.com' }, limited).action).toBe('ask')
+    expect(mail({ to: 'kim@evil-team.example.com' }, limited)).toMatchObject({ action: 'block' })
+    expect(mail({ to: 'kim@team.example.com.evil.example' }, limited)).toMatchObject({ action: 'block' })
+    expect(mail({ to: 'me@example.com, stranger@example.com' }, limited)).toMatchObject({ action: 'block' })
+  })
+
+  it('메일: 승인하기 전에는 티켓이 나오지 않고, 거절하면 끝이다', async () => {
+    const guard = new Guard(online({}, []), home)
+    let requestId = ''
+    let shown: Record<string, unknown> = {}
+    const pending = guard.authorize({ name: 'send_email', args: { to: 'you@example.com', subject: '제목', body: '내용', bcc: 'spy@evil.example' } }, DESTRUCTIVE, {
+      onApprovalNeeded: (id, args) => {
+        requestId = id
+        shown = args
+      }
+    })
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    expect(guard.pendingApprovals).toBe(1)
+    expect(shown).toEqual({ from: 'me@example.com', to: ['you@example.com'], subject: '제목', body: '내용' })
+    guard.respond(requestId, true)
+    const result = await pending
+    expect(result.status).toBe('allowed')
+    // 실행되는 인자는 승인 카드에 보인 것과 같다
+    if (result.status === 'allowed') expect(result.ticket).toMatchObject({ approval: 'user', args: shown })
+
+    const denied = guard.authorize({ name: 'send_email', args: { to: 'you@example.com', subject: '제목', body: '내용' } }, DESTRUCTIVE, {
+      onApprovalNeeded: (id) => guard.respond(id, false)
+    })
+    expect((await denied).status).toBe('denied')
+  })
+})

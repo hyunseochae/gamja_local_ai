@@ -1,6 +1,7 @@
 import { motion } from 'framer-motion'
 import {
   ArrowUp,
+  CloudSun,
   FolderOpen,
   Info,
   Lock,
@@ -16,12 +17,14 @@ import {
 } from 'lucide-react'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { POTATO_HEADROOM, POTATO_SIDE_MARGIN, type OverlayLayout, type PotatoSize } from '@shared/layout'
+import type { MailAccountView } from '@shared/mail'
 import { deviceName } from '@shared/platform'
 import { folderName } from '@shared/toolLabels'
 import type { Bootstrap, Health, Season } from '@shared/types'
 import type { AgentController, ChatItem } from '../hooks/useAgent'
 import { SEASON_GREETING, SEASON_ICON } from '../utils/season'
 import { ApprovalCard } from './ApprovalCard'
+import { MailSetup } from './MailSetup'
 import { Markdown } from './Markdown'
 import { PotatoFace } from './SeasonMenu'
 import { ToolChip } from './ToolChip'
@@ -240,7 +243,8 @@ function Welcome({
   const suggestions: { icon: LucideIcon; text: string }[] = [
     { icon: FolderOpen, text: `${first} 폴더에 뭐가 있는지 보여줘` },
     { icon: Sparkles, text: `${first} 폴더를 종류별로 정리해줘` },
-    { icon: PencilLine, text: `${last}에 오늘 할 일 메모 만들어줘` }
+    { icon: PencilLine, text: `${last}에 오늘 할 일 메모 만들어줘` },
+    ...(bootstrap?.internet.weather ? [{ icon: CloudSun, text: '오늘 날씨 알려줘' }] : [])
   ]
 
   return (
@@ -332,6 +336,12 @@ interface ChatPopupProps {
   /** 이름을 묻는 동안 입력창에 적은 대답을 저장한다. 문제가 있으면 안내 문구를 돌려준다 */
   onAnswerName: (answer: string) => Promise<string | null>
   onCancelRename: () => void
+  /** 메일 계정 연결 칸을 보여 주는 중인가 */
+  mailSetup: boolean
+  /** 지금 연결된 메일 계정 */
+  mail: MailAccountView
+  onMailDone: (account: MailAccountView) => void
+  onMailCancel: () => void
   health: Health | null
   checkingHealth: boolean
   onRecheck: () => void
@@ -351,6 +361,10 @@ export function ChatPopup({
   nameAsk,
   onAnswerName,
   onCancelRename,
+  mailSetup,
+  mail,
+  onMailDone,
+  onMailCancel,
   health,
   checkingHealth,
   onRecheck,
@@ -385,7 +399,7 @@ export function ChatPopup({
   useLayoutEffect(() => {
     const element = scrollRef.current
     if (element && stickToBottom.current) element.scrollTop = element.scrollHeight
-  }, [agent.items, agent.running, health, nameAsk, nameError])
+  }, [agent.items, agent.running, health, nameAsk, nameError, mailSetup])
 
   // 입력창 높이를 내용에 맞춘다 (최대 4줄)
   useLayoutEffect(() => {
@@ -430,12 +444,24 @@ export function ChatPopup({
 
   /** 이 컴퓨터를 부르는 이름 ("PC" · "Mac") */
   const device = deviceName(bootstrap?.platform ?? '')
+  // 인터넷을 쓰는 도구가 켜져 있으면 "밖으로 나가지 않아요"라고 말할 수 없다: 무엇이 인터넷을 쓰는지 그대로 적는다
+  const online = [bootstrap?.internet.weather && '날씨', bootstrap?.internet.search && '검색', bootstrap?.internet.email && '메일'].filter(Boolean)
+  const mailForm = mailSetup && !nameAsk && (
+    <MailSetup
+      account={mail}
+      onDone={(account, message) => {
+        onMailDone(account)
+        notify(message)
+      }}
+      onCancel={onMailCancel}
+    />
+  )
   const ollama = health?.ollama
   const ready = ollama?.ok === true && ollama.modelAvailable
   const statusText = !health
     ? '연결 확인하는 중'
     : ready
-      ? `${ollama?.model} · 이 ${device} 안에서만 동작`
+      ? `${ollama?.model} · 이 ${device}${online.length > 0 ? '에서 동작' : ' 안에서만 동작'}`
       : !ollama?.ok
         ? 'Ollama 연결 안 됨'
         : '모델 준비 안 됨'
@@ -503,6 +529,8 @@ export function ChatPopup({
             {agent.items.length === 0 ? (
               nameAsk ? (
                 <NameAsk mode={nameAsk} calledAs={calledAs} error={nameError} onCancel={onCancelRename} />
+              ) : mailForm ? (
+                <div className="flex min-h-full flex-col justify-center pr-1.5">{mailForm}</div>
               ) : (
                 // 준비가 안 됐을 때는 안내만 보여 준다
                 !problem && <Welcome season={season} bootstrap={bootstrap} calledAs={calledAs} justNamed={justNamed} onPick={submit} />
@@ -514,6 +542,7 @@ export function ChatPopup({
                 ))}
                 {showTyping && <TypingDots />}
                 {nameAsk && <NameAsk mode={nameAsk} calledAs={calledAs} error={nameError} onCancel={onCancelRename} />}
+                {mailForm && <div className="pr-1.5">{mailForm}</div>}
               </>
             )}
           </div>
@@ -563,7 +592,7 @@ export function ChatPopup({
           </div>
           <div className="mt-[7px] flex items-center justify-center gap-1 text-[10.5px] leading-none text-ink-3">
             <Lock size={9.5} strokeWidth={2.4} />
-            대화와 파일은 이 {device} 밖으로 나가지 않아요
+            {online.length > 0 ? `모델과 파일은 이 ${device} 안에서 · ${online.join('·')}만 인터넷을 써요` : `대화와 파일은 이 ${device} 밖으로 나가지 않아요`}
           </div>
         </div>
       </section>

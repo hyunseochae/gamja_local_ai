@@ -2,6 +2,7 @@
 import { ipcMain, screen, type BrowserWindow, type IpcMainEvent, type IpcMainInvokeEvent } from 'electron'
 import { IPC } from '@shared/ipc'
 import { isSeasonOverride } from '@shared/season'
+import { NO_MAIL_ACCOUNT, type MailAccountView, type MailConnectResult } from '@shared/mail'
 import type { Bootstrap, CursorPoint, Health, SeasonOverride, SendResult, UserNameResult } from '@shared/types'
 import type { Agent } from './agent'
 import type { Guard } from './guard'
@@ -21,6 +22,9 @@ export interface IpcContext {
   setSeasonOverride: (value: SeasonOverride) => SeasonOverride
   /** 사용자의 대답에서 이름을 골라 저장한다 */
   setUserName: (answer: unknown) => UserNameResult
+  /** 메일 계정으로 로그인해 보고 저장한다 / 연결을 끊는다 */
+  connectMail: (request: unknown) => Promise<MailConnectResult>
+  disconnectMail: () => MailAccountView
   placement: WindowPlacement
   quit: () => void
 }
@@ -119,6 +123,23 @@ export function registerIpc(context: IpcContext): void {
     if (!trusted(event)) return { ok: false, error: '허용되지 않은 요청입니다.' }
     return context.setUserName(answer)
   })
+
+  // 메일 계정: 비밀번호는 이 채널로만 들어오고, 모델·감사 로그·Renderer 로는 나가지 않는다
+  let connectingMail = false
+  ipcMain.handle(IPC.mailConnect, async (event, request: unknown): Promise<MailConnectResult> => {
+    if (!trusted(event)) return { ok: false, error: '허용되지 않은 요청입니다.' }
+    if (connectingMail) return { ok: false, error: '아직 확인하는 중이에요.' }
+    connectingMail = true
+    try {
+      return await context.connectMail(request)
+    } catch {
+      return { ok: false, error: '메일 계정을 확인하지 못했어요.' }
+    } finally {
+      connectingMail = false
+    }
+  })
+
+  ipcMain.handle(IPC.mailDisconnect, (event): MailAccountView => (trusted(event) ? context.disconnectMail() : NO_MAIL_ACCOUNT))
 
   ipcMain.handle(IPC.send, (event, text: unknown): SendResult => {
     if (!trusted(event)) return { ok: false, error: '허용되지 않은 요청입니다.' }

@@ -12,6 +12,8 @@ export const IPC = {
   setSeasonOverride: 'ui:set-season-override',
   setPotatoScale: 'ui:set-potato-scale',
   setUserName: 'ui:set-user-name',
+  mailConnect: 'mail:connect',
+  mailDisconnect: 'mail:disconnect',
   command: 'ui:command',
   send: 'agent:send',
   abort: 'agent:abort',
