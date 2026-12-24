@@ -4,6 +4,7 @@
  */
 import fs from 'node:fs'
 import os from 'node:os'
+import path from 'node:path'
 import { load } from 'js-yaml'
 import { z } from 'zod'
 import { POTATO_SCALE_DEFAULT, POTATO_SCALE_MAX, POTATO_SCALE_MIN } from '@shared/layout'
@@ -106,7 +107,9 @@ export const ConfigSchema = z.object({
       temperature: z.number().min(0).max(2).default(0.2),
       maxToolIterations: z.number().int().min(1).max(50).default(10),
       numCtx: z.number().int().min(2048).max(262144).default(8192),
-      maxResponseTokens: z.number().int().min(128).max(32768).default(2048)
+      maxResponseTokens: z.number().int().min(128).max(32768).default(2048),
+      /** 생각(thinking) 기능을 켤지. 적지 않으면 모델의 기본값대로 (생각 기능이 없는 모델에는 적지 않는다) */
+      think: z.boolean().optional()
     })
     .prefault({}),
   security: z
@@ -165,6 +168,8 @@ export interface LoadedConfig {
   /** security.allowedDirectories 는 정규화된 절대 경로 */
   config: AppConfig
   path: string | null
+  /** 함께 읽은 config.local.yaml (있을 때만) */
+  localPath?: string
   /** 파일을 읽거나 검증하지 못했을 때의 설명. 이 경우 config 는 기본값이며 에이전트는 실행을 거부한다. */
   error?: string
 }
@@ -195,15 +200,49 @@ export function parseConfig(raw: unknown, home: string = os.homedir()): AppConfi
   return config
 }
 
+/** config.yaml 옆에 두는, 이 컴퓨터만의 설정 파일 */
+export const LOCAL_CONFIG_NAME = 'config.local.yaml'
+
+const isPlainObject = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value)
+
+/** 설정 두 벌을 합친다: 같은 키는 over 가 이긴다. 묶음(객체)은 안쪽까지 합치고, 목록과 값은 통째로 바꾼다 */
+export function mergeConfig(base: unknown, over: unknown): unknown {
+  if (!isPlainObject(base) || !isPlainObject(over)) return over === undefined ? base : over
+  const merged: Record<string, unknown> = { ...base }
+  for (const [key, value] of Object.entries(over)) merged[key] = mergeConfig(base[key], value)
+  return merged
+}
+
+/**
+ * 설정을 읽는다. config.yaml 옆에 config.local.yaml 이 있으면 그 위에 덮어쓴다.
+ *
+ * config.yaml 은 저장소에 올라가 여러 컴퓨터가 함께 쓰므로, 컴퓨터마다 달라야 하는 값(예: 그래픽 메모리에 맞는 모델)은
+ * 저장소에 올리지 않는 config.local.yaml 에 적는다. 감자가 직접 고쳐 쓰는 ui 값(자리 · 크기 · 이름)은 지금도
+ * config.yaml 에 쓰이므로, config.local.yaml 에는 ui 를 적지 않는다 (적으면 메뉴에서 바꾼 값이 다음 실행에 가려진다).
+ */
 export function loadConfig(filePath: string | null, home: string = os.homedir()): LoadedConfig {
   if (filePath === null || !fs.existsSync(filePath)) {
     return { config: parseConfig({}, home), path: null }
   }
+  const localPath = path.join(path.dirname(filePath), LOCAL_CONFIG_NAME)
+  const hasLocal = fs.existsSync(localPath)
   try {
-    const raw = load(fs.readFileSync(filePath, 'utf8'))
-    return { config: parseConfig(raw, home), path: filePath }
+    let raw = load(fs.readFileSync(filePath, 'utf8'))
+    if (hasLocal) {
+      let local: unknown
+      try {
+        const text = fs.readFileSync(localPath, 'utf8')
+        // 주석만 있는 파일은 비어 있는 것으로 본다 (js-yaml 은 빈 문서를 오류로 본다)
+        local = text.replace(/^\s*(#.*)?$/gm, '').trim() === '' ? undefined : load(text)
+      } catch (error) {
+        throw new Error(`${LOCAL_CONFIG_NAME}: ${describeError(error)}`)
+      }
+      if (local !== undefined && local !== null && !isPlainObject(local)) throw new Error(`${LOCAL_CONFIG_NAME}: 설정은 "항목: 값" 꼴이어야 합니다`)
+      raw = mergeConfig(raw ?? {}, local ?? {})
+    }
+    return { config: parseConfig(raw, home), path: filePath, localPath: hasLocal ? localPath : undefined }
   } catch (error) {
-    return { config: parseConfig({}, home), path: filePath, error: describeError(error) }
+    return { config: parseConfig({}, home), path: filePath, localPath: hasLocal ? localPath : undefined, error: describeError(error) }
   }
 }
 

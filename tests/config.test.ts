@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
-import { loadConfig, parseConfig, writeSeasonOverride, writeUiSetting, writeUserName } from '../src/main/config'
+import { loadConfig, mergeConfig, parseConfig, writeSeasonOverride, writeUiSetting, writeUserName } from '../src/main/config'
 import { resolveSeason, seasonForMonth } from '../src/shared/season'
 
 let dir: string
@@ -54,6 +54,60 @@ describe('config.yaml', () => {
     expect(text).toContain('seasonOverride: "summer" # 설명')
     expect(text).toContain('# 주석')
     expect(loadConfig(file, dir).config.ui.seasonOverride).toBe('summer')
+  })
+})
+
+describe('이 컴퓨터만의 설정 (config.local.yaml)', () => {
+  const write = (folder: string, name: string, text: string): string => {
+    fs.mkdirSync(path.join(dir, folder), { recursive: true })
+    const file = path.join(dir, folder, name)
+    fs.writeFileSync(file, text)
+    return file
+  }
+
+  it('같은 키는 덮어쓰고, 적지 않은 키는 config.yaml 의 값을 그대로 쓴다', () => {
+    const file = write('local-a', 'config.yaml', 'llm:\n  model: "qwen2.5:7b"\n  temperature: 0.2\ninternet:\n  weather:\n    enabled: true\n')
+    write('local-a', 'config.local.yaml', '# 이 PC 만\nllm:\n  model: "gemma4:e4b-it-qat"\n  think: false\n')
+    const loaded = loadConfig(file, dir)
+    expect(loaded.error).toBeUndefined()
+    expect(loaded.localPath).toBe(path.join(dir, 'local-a', 'config.local.yaml'))
+    expect(loaded.config.llm).toMatchObject({ model: 'gemma4:e4b-it-qat', think: false, temperature: 0.2 })
+    expect(loaded.config.internet.weather.enabled).toBe(true)
+  })
+
+  it('없으면 config.yaml 만 읽고, 생각 설정은 보내지 않는다', () => {
+    const file = write('local-b', 'config.yaml', 'llm:\n  model: "qwen2.5:7b"\n')
+    const loaded = loadConfig(file, dir)
+    expect(loaded.localPath).toBeUndefined()
+    expect(loaded.config.llm.model).toBe('qwen2.5:7b')
+    expect(loaded.config.llm.think).toBeUndefined()
+  })
+
+  it('비어 있는 파일은 없는 것과 같고, 잘못된 파일은 어느 파일인지 알려 준다', () => {
+    const empty = write('local-c', 'config.yaml', 'llm:\n  model: "qwen2.5:7b"\n')
+    write('local-c', 'config.local.yaml', '# 아직 아무것도 없음\n')
+    const loaded = loadConfig(empty, dir)
+    expect(loaded.error).toBeUndefined()
+    expect(loaded.config.llm.model).toBe('qwen2.5:7b')
+
+    const broken = write('local-d', 'config.yaml', 'llm:\n  model: "qwen2.5:7b"\n')
+    write('local-d', 'config.local.yaml', 'llm: [oops\n')
+    expect(loadConfig(broken, dir).error).toContain('config.local.yaml')
+
+    const list = write('local-e', 'config.yaml', 'llm:\n  model: "qwen2.5:7b"\n')
+    write('local-e', 'config.local.yaml', '- "gemma"\n')
+    expect(loadConfig(list, dir).error).toContain('config.local.yaml')
+
+    // 덮어쓴 값도 같은 검증을 거친다 (로컬 전용: LLM 주소)
+    const remote = write('local-f', 'config.yaml', 'llm:\n  model: "qwen2.5:7b"\n')
+    write('local-f', 'config.local.yaml', 'llm:\n  baseUrl: "https://api.example.com"\n')
+    expect(loadConfig(remote, dir).error).toContain('llm.baseUrl')
+  })
+
+  it('묶음은 안쪽까지 합치고 목록은 통째로 바꾼다', () => {
+    expect(mergeConfig({ a: { b: 1, c: 2 }, list: [1, 2], keep: 'x' }, { a: { c: 3 }, list: [9] })).toEqual({ a: { b: 1, c: 3 }, list: [9], keep: 'x' })
+    expect(mergeConfig({ a: 1 }, {})).toEqual({ a: 1 })
+    expect(mergeConfig({ a: { b: 1 } }, { a: null })).toEqual({ a: null })
   })
 })
 

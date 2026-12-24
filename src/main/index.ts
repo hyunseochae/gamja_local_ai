@@ -262,7 +262,8 @@ function start(): void {
     model: config.llm.model,
     temperature: config.llm.temperature,
     numCtx: config.llm.numCtx,
-    maxResponseTokens: config.llm.maxResponseTokens
+    maxResponseTokens: config.llm.maxResponseTokens,
+    think: config.llm.think
   })
 
   const window = createWindow()

@@ -7,7 +7,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import type { AgentEvent, ApprovalRequest } from '../src/shared/types'
-import { Agent, endsWithUnfulfilledIntent, isRepeating } from '../src/main/agent'
+import { Agent, endsWithUnfulfilledIntent, isRepeating, writesToolCallAsText } from '../src/main/agent'
 import { AuditLog } from '../src/main/audit'
 import { Guard, normalizeAllowedDirectories, type GuardPolicy } from '../src/main/guard'
 import type { LlmChunk, LlmClient, LlmMessage } from '../src/main/llm'
@@ -518,10 +518,46 @@ describe('말만 하고 멈춘 모델 떠밀기', () => {
       '파일을 모두 옮겼습니다.',
       '확인하겠습니다. 어느 폴더를 볼까요?',
       '어느 지역인지 알려주시면 감사하겠습니다.',
+      '그 파일이 어디 있는지는 모르겠어요.',
+      '안녕하세요! 정리하고 싶은 폴더가 있으신가요? 제가 도와드릴게요!',
+      '필요한 작업이 있으시면 편하게 말씀해 주세요. 제가 바로 처리해 드릴게요.',
+      '폴더 이름을 알려 주시면 정리해 드릴게요.',
+      '언제든 불러 주세요. 기다리고 있겠습니다.',
       '받는 분의 주소를 알려 주시길 부탁드리겠습니다.'
     ]) {
       expect(endsWithUnfulfilledIntent(text), text).toBe(false)
     }
+  })
+
+  it('도구 호출을 글로만 적고 끝내면 실제로 부르도록 한 번 더 시킨다', async () => {
+    const target = path.join(allowed, '할일.txt')
+    const prose = `먼저 파일을 만듭니다:\n\n\`\`\`powershell\nwrite_file {"path": ${JSON.stringify(target)}, "content": "1. 운동하기"}\n\`\`\`\n\n이제 작업이 모두 완료되었습니다.`
+    const h = harness([[{ content: prose }], [call('write_file', { path: target, content: '1. 운동하기' })], [{ content: '만들었어요.' }]], (request, guard) =>
+      guard.respond(request.requestId, true)
+    )
+    await h.agent.run('할일.txt 만들어줘')
+    expect(fs.readFileSync(target, 'utf8')).toBe('1. 운동하기')
+    expect(h.llm.seen[1].at(-1)?.content).toContain('글로 적은 도구 호출은 실행되지 않았습니다')
+  })
+
+  it('도구 호출을 글로 적은 꼴 가려내기', () => {
+    const names = ['write_file', 'create_directory', 'list_directory']
+    for (const text of [
+      'write_file {"path": "C:\\a.txt", "content": "x"}',
+      '```\ncreate_directory({"path": "x"})\n```',
+      '- write_file: {"path": "x"}',
+      '먼저 list_directory { "path": "x" } 를 부릅니다',
+      // 명령처럼 적은 꼴 (qwen2.5:7b 의 실제 출력)
+      '먼저 폴더를 만듭니다:\n\n```powershell\ncreate_directory "C:\\Users\\me\\새해 계획"\n```',
+      '-write_file C:\\Users\\me\\할일.txt {"content": "x"}',
+      '  list_directory ~/Downloads'
+    ]) {
+      expect(writesToolCallAsText(text, names), text).toBe(true)
+    }
+    for (const text of ['write_file 도구로 파일을 만들었어요.', '- write_file: 파일을 쓰는 도구', '설정은 {"path": "x"} 입니다.', 'my_write_file {"path": "x"}', '파일을 만들었습니다.', '']) {
+      expect(writesToolCallAsText(text, names), text).toBe(false)
+    }
+    expect(writesToolCallAsText('write_file {"path": "x"}', [])).toBe(false)
   })
 
   it('예고만 하고 도구를 부르지 않으면 이어서 하도록 한 번 더 시킨다', async () => {

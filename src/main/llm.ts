@@ -43,6 +43,11 @@ export interface OllamaOptions {
   numCtx: number
   /** 한 번의 응답에서 만들 수 있는 최대 토큰 수. 모델이 같은 말을 끝없이 이어 가는 것을 막는다. */
   maxResponseTokens: number
+  /**
+   * 답하기 전에 속으로 생각하는 기능(thinking)을 켤지. 없으면 요청에 넣지 않는다(그 모델의 기본값대로).
+   * Gemma 4 는 기본이 켜짐이라 그대로 두면 첫 글자까지 5초쯤 걸린다 — false 를 보내면 바로 답한다.
+   */
+  think?: boolean
 }
 
 export class OllamaClient implements LlmClient {
@@ -65,6 +70,7 @@ export class OllamaClient implements LlmClient {
         messages: messages as Message[],
         tools: tools as unknown as Tool[],
         stream: true,
+        ...(this.options.think === undefined ? {} : { think: this.options.think }),
         options: {
           temperature: this.options.temperature,
           num_ctx: this.options.numCtx,
@@ -118,6 +124,9 @@ export class OllamaClient implements LlmClient {
     }
     if (/does not support tools/i.test(message)) {
       return `모델 "${model}"은(는) 도구 호출을 지원하지 않아요. config.yaml 의 llm.model 을 qwen2.5:7b 같은 Tool Calling 지원 모델로 바꿔 주세요.`
+    }
+    if (/does not support thinking/i.test(message)) {
+      return `모델 "${model}"에는 생각 기능이 없어요. 설정의 llm.think 줄을 지워 주세요.`
     }
     if (err.status_code === 404 || /not found/i.test(message)) {
       return `모델 "${model}"이(가) 설치되어 있지 않아요. 터미널에서 \`ollama pull ${model}\` 을 실행해 주세요.`

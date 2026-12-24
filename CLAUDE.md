@@ -15,6 +15,7 @@
   * 타입 체크: `npm run typecheck`
   * 빌드 후 실행: `npm run build` → `npm start`
 * **실행 전 준비:** [Ollama](https://ollama.com) 설치 후 `ollama pull qwen2.5:7b` (모델은 `config.yaml` 의 `llm.model`. VRAM 에 전부 올라가는 크기를 쓴다 — 8GB 는 `qwen2.5:7b`, 12GB 이상은 `qwen2.5:14b`).
+* **컴퓨터마다 다른 설정:** `config.yaml` 은 저장소에 올라가 여러 컴퓨터가 함께 쓴다. 그 컴퓨터만의 값(모델 등)은 옆의 `config.local.yaml`(gitignore)에 적는다 — 같은 키를 덮어쓴다. Windows PC(VRAM 8GB)는 `gemma4:e4b-it-qat` + `think: false`, Mac 은 `qwen2.5:7b` 를 쓴다. 프롬프트·떠밀기 규칙을 고치면 두 모델 모두로 잰다.
 
 ## 3. 아키텍처 및 코딩 원칙 (MUST FOLLOW)
 1. **Electron 보안 원칙:**

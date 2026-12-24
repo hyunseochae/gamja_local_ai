@@ -77,8 +77,34 @@ export function endsWithUnfulfilledIntent(content: string): boolean {
   // 사용자에게 무언가를 부탁하며 끝난 말도 예고가 아니다: 대답을 기다려야 한다.
   // (지역을 되물으며 "…알려주시면 감사하겠습니다." 로 끝낸 답을 떠밀었더니, 모델이 묻지도 않은 서울의 날씨를 지어냈다)
   if (/(감사하|고맙|부탁드리|바라)겠(습니다|어요)[.!~… ]*$/.test(sentence)) return false
+  // 모른다는 말, 그리고 "언제든 도와드릴게요" · "기다리고 있겠습니다" 같은 인사도 예고가 아니다.
+  // ("…모르겠어요." 로 끝난 답을 떠밀어 같은 답이 세 번 나왔고, "제가 도와드릴게요!" 뒤에 엉뚱한 한마디가 붙었다)
+  if (/모르겠|(도와\s?드리|도와\s?드릴|돕|도울|기다리|기다릴|대기하고 있)[가-힣]*(겠습니다|겠어요|게요)[.!~… ]*$/.test(sentence)) return false
+  // 같은 줄에서 사용자에게 먼저 말해 달라고 했다면 그 뒤의 "~할게요" 는 대답을 기다리는 말이다
+  // ("필요한 작업이 있으시면 말씀해 주세요. 제가 바로 처리해 드릴게요.")
+  if (/[?？]|(있으시면|필요하시면|원하시면|주시면)|(말씀해|알려|불러)\s?주(세요|십시오)/.test(last.slice(0, last.length - sentence.length))) return false
+  if (/(으시면|하시면|주시면|으면|하면)\s/.test(sentence)) return false
   return /((?<![알좋])겠습니다|(?<![알좋])겠어요|[가-힣]게요)[.!~… ]*$/.test(sentence)
 }
+
+/**
+ * 답변이 도구 호출을 부르지 않고 글로만 적었는가. 두 가지 꼴을 본다:
+ *  - 도구 이름 바로 뒤에 인자 묶음을 적은 것: `write_file {"path": "…"}`
+ *  - 줄 첫머리에 도구 이름을 명령처럼 적은 것: `create_directory "C:\…\새해 계획"` · `-write_file C:\…\할일.txt`
+ * 실측(qwen2.5:7b): "폴더를 만들고 그 안에 파일을 만들어줘" 에 도구를 부르지 않고 호출문을 설명처럼 적은 뒤
+ * "작업이 모두 완료되었습니다" 로 끝낸 일이 24번 중 3번(도구가 12개일 때) · 8번(15개일 때) 있었다 — 아무것도 만들어지지 않았다.
+ */
+export function writesToolCallAsText(content: string, toolNames: readonly string[]): boolean {
+  if (toolNames.length === 0) return false
+  const names = toolNames.map((name) => name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')
+  const withArguments = new RegExp(`(?:^|[^A-Za-z0-9_])(?:${names})\\s*[(:]?\\s*\\{\\s*"`)
+  // 이름 뒤에 따옴표·중괄호나 경로(C:\ · / · ~)가 바로 오는 줄. "write_file 도구로 만들었어요" 같은 설명은 해당하지 않는다
+  const asCommand = new RegExp(`^[\\s\\-*>$\`]*(?:${names})\\s*\\(?\\s*(?:["'{]|[A-Za-z]:[\\\\/]|[/~])`, 'm')
+  return withArguments.test(content) || asCommand.test(content)
+}
+
+const TEXT_CALL_NUDGE_MESSAGE =
+  '(자동 안내) 방금 글로 적은 도구 호출은 실행되지 않았습니다. 아직 아무것도 바뀌지 않았습니다. 호출문을 글로 적지 말고, 지금 실제로 그 도구들을 호출하세요.'
 
 /** 같은 내용을 고장 난 듯 되풀이하고 있는가. (마지막 200자가 앞에서 이미 세 번 넘게 그대로 나왔다) */
 export function isRepeating(content: string): boolean {
@@ -136,6 +162,26 @@ export function claimsMailSent(answer: string): boolean {
     .split(/(?<=[.!?。])\s+|\n+/)
     .some((sentence) => SENT_CLAIM.test(sentence) && !/않|못|안 보|실패/.test(sentence))
 }
+
+/** 사용자가 메일을 보내 달라고 했는가 */
+const wantsMailSent = (userText: string): boolean => MAIL_REQUEST.test(userText) && /(보내|전송|발송|알려)/.test(userText)
+
+/**
+ * 답변이 "이 내용으로 메일을 보내도 될까요?" 처럼 보내도 되는지 되묻는 말로 끝났는가.
+ * "어느 주소로 보낼까요?" 처럼 모르는 것을 묻는 말은 아니다 (그건 사용자가 답해야 한다).
+ */
+export function asksToSendMail(content: string): boolean {
+  const sentence = content.trim().split(/(?<=[.!?。？])\s+|\n+/).at(-1) ?? ''
+  if (/(어느|어떤|무엇|무슨|뭐|뭘|누구|어디|언제|몇)/.test(sentence)) return false
+  return /(보내도\s?(될까요|괜찮을까요|되겠습니까)|보내면\s?될까요|보낼까요|보내\s?드릴까요|전송할까요|발송할까요)[?？]["'”’)\]]*$/.test(sentence)
+}
+
+/**
+ * 보내 달라고 한 메일을 두고 되묻는 모델에게 건네는 말.
+ * 실측(gemma4:e4b): 주소·제목·내용을 다 말해 줘도 3번 중 3번 "이 내용으로 메일을 보내도 될까요?" 하고 멈췄다.
+ * 허락은 승인 카드가 받는다 — 카드에 받는 사람과 본문이 그대로 보이므로, 글로 한 번 더 묻게 둘 까닭이 없다.
+ */
+const MAIL_GO_AHEAD_MESSAGE = `${AUTO_NOTE} 사용자는 이미 메일을 보내 달라고 했습니다. 보낼 내용은 시스템이 승인 버튼과 함께 사용자에게 보여 주고 허락을 받으니, 되묻지 말고 지금 send_email 을 호출하세요.`
 
 const MAIL_NOT_SENT_MESSAGE =
   '메일은 보내지지 않았어요. 감자가 보냈다고 말했지만 실제로 나간 메일은 없습니다. 보내려면 "지금 메일 보내줘"라고 다시 말해 주세요.'
@@ -254,6 +300,10 @@ export class Agent {
       /** 이 실행에서 메일을 보내려 했는가 / 실제로 나갔는가 (보내지 않고 보냈다고 말하는 답을 가려내는 데 쓴다) */
       let mailAttempted = false
       let mailSent = false
+      /** "보내도 될까요?" 하고 되물어서 한 번 떠밀었다 */
+      let mailNudged = false
+      /** 보내려던 메일이 거절·차단되거나 실패했다 (그 뒤에는 다시 보내라고 떠밀지 않는다) */
+      let mailRefused = false
       /** 이 실행에서 감자가 한 말 전부 */
       let spoken = ''
       let finished = false
@@ -320,11 +370,24 @@ export class Agent {
         })
 
         if (calls.length === 0) {
+          // 보내 달라고 한 메일을 두고 보내도 되는지 되묻는다면, 승인 카드가 그 일을 하므로 바로 부르게 한 번 떠민다.
+          if (!mailNudged && !mailSent && !mailRefused && nudges < MAX_NUDGES && tools.traitsOf('send_email') && wantsMailSent(userText) && asksToSendMail(content)) {
+            mailNudged = true
+            nudges++
+            remember({ role: 'user', content: MAIL_GO_AHEAD_MESSAGE })
+            continue
+          }
           // 미뤄 둔 쓰기를 다시 부르지 않고 끝내려 한다면 (하지도 않은 일을 했다고 말하게 된다) 한 번 떠민다.
           if (deferredWrite && nudges < MAX_NUDGES && !endsWithQuestion(content)) {
             deferredWrite = false
             nudges++
             remember({ role: 'user', content: DEFERRED_NUDGE_MESSAGE })
+            continue
+          }
+          // 도구 호출을 글로만 적고 끝냈다면 (실행된 것이 없는데 다 했다고 말하게 된다) 실제로 부르도록 떠민다.
+          if (nudges < MAX_NUDGES && writesToolCallAsText(raw, llmTools.map((tool) => tool.function.name))) {
+            nudges++
+            remember({ role: 'user', content: TEXT_CALL_NUDGE_MESSAGE })
             continue
           }
           // 다음 단계를 말로만 예고하고 멈췄다면, 몇 번까지는 이어서 하도록 떠민다.
@@ -355,7 +418,10 @@ export class Agent {
           }
           const result = await this.handleToolCall(runId, `${runId}:t${callCount++}`, call, signal)
           remember({ role: 'tool', content: result, tool_name: call.name })
-          if (call.name === 'send_email' && !/^\[(오류|차단됨|거절됨)\]/.test(result)) mailSent = true
+          if (call.name === 'send_email') {
+            if (/^\[(오류|차단됨|거절됨)\]/.test(result)) mailRefused = true
+            else mailSent = true
+          }
           if (traits?.readOnly) readInThisTurn = true
           else deferredWrite = false
         }

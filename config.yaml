@@ -13,7 +13,10 @@ llm:
   # - qwen2.5:7b  (4.7GB): VRAM 8GB 에서 100% GPU, 초당 약 45토큰
   # - qwen2.5:14b (9.0GB): VRAM 12GB 이상 권장. 8GB 에서는 절반이 CPU 로 돌아 초당 약 6토큰
   # - Apple Silicon Mac: 메모리 16GB(M2)에서 qwen2.5:7b 가 100% GPU, 초당 약 19토큰
+  # - gemma4:e4b-it-qat (6.1GB): VRAM 8GB 에서 100% GPU, 초당 약 60토큰. 아래 think: false 와 함께 쓰세요
+  # 컴퓨터마다 다른 모델을 쓰려면 이 파일 옆에 config.local.yaml 을 만들어 llm 항목만 적으세요 (저장소에 올라가지 않습니다).
   model: "qwen2.5:7b"
+  # think: false # 생각(thinking) 기능이 있는 모델(Gemma 4 등)에서 끄려면 주석을 푸세요. 켜 두면 첫 글자까지 5초쯤 걸립니다
   temperature: 0.2
   maxToolIterations: 10
   numCtx: 8192 # 컨텍스트 길이(토큰). 도구 목록이 들어가므로 8192 이상을 권장합니다

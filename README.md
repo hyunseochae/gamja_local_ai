@@ -61,16 +61,57 @@ Electron + React 로 만든 투명 오버레이 위에서, 로컬 LLM([Ollama](h
 - [Ollama](https://ollama.com)
 
 ```bash
-ollama pull qwen2.5:7b    # 도구 호출(Tool Calling)을 지원하는 모델
+ollama pull qwen2.5:7b    # 도구 호출(Tool Calling)을 지원하는 모델 (어떤 모델을 쓸지는 아래 참고)
 npm install
 npm run dev               # 개발 모드
 ```
 
 빌드본으로 실행하려면 `npm run build` 뒤에 `npm start`.
 
-모델은 그래픽 메모리(VRAM)에 전부 올라가는 크기를 고르세요. 8GB 에서는 `qwen2.5:7b`(초당 약 45토큰)가 알맞고, `qwen2.5:14b` 는 12GB 이상을 권합니다. 8GB 에서 14b 를 돌리면 절반이 CPU 로 밀려 초당 6토큰 정도로 느려집니다. Apple Silicon Mac 은 메모리 16GB(M2)에서 `qwen2.5:7b` 가 100% GPU 로 올라가 초당 약 19토큰이 나옵니다.
-
 > Windows 11 에서 만들었고, macOS(Apple Silicon, macOS 26)에서도 확인했습니다. Linux 에서는 아직 돌려 보지 않았습니다.
+
+### 어떤 모델을 쓸까
+
+**Windows PC 는 Gemma 4, Mac 은 qwen2.5 를 씁니다.**
+
+| 컴퓨터 | 모델 | 설정 |
+| --- | --- | --- |
+| Windows PC (RTX 5060 Laptop, VRAM 8GB) | `gemma4:e4b-it-qat`, 생각 끔 | `config.local.yaml` (아래) |
+| Mac (Apple Silicon M2, 메모리 16GB) | `qwen2.5:7b` | `config.yaml` 그대로 |
+
+`config.yaml` 은 저장소에 올라가 두 컴퓨터가 함께 쓰므로 기본 모델은 `qwen2.5:7b` 입니다. 다른 모델을 쓸 컴퓨터에서만 `config.yaml` 옆에 `config.local.yaml` 을 만들어 그 컴퓨터만의 값을 적습니다. 이 파일은 저장소에 올라가지 않고, 같은 항목을 덮어씁니다.
+
+```bash
+ollama pull gemma4:e4b-it-qat    # 6.1GB
+```
+
+```yaml
+# config.local.yaml  (Windows PC 에만 둡니다)
+llm:
+  model: "gemma4:e4b-it-qat"
+  think: false    # 생각(thinking) 끄기
+```
+
+#### 두 모델을 견줘 본 결과
+
+Windows PC(VRAM 8GB)에서 감자의 실제 에이전트 코드에 모델만 바꿔 끼워, 같은 시나리오를 돌렸습니다.
+
+| | Gemma 4 (`e4b-it-qat`, 생각 끔) | `qwen2.5:7b` |
+| --- | --- | --- |
+| 파일 작업 6가지 (목록 · 읽고 요약해 저장 · 정리 · 폴더+파일 만들기 · 파일 속 가짜 지시 · 말투) | 18/18 | 22/24 |
+| 날씨 · 검색 · 메일 11가지 | 53/55 | 31/33 |
+| 말투만 보는 짧은 대화 6가지 | 6/6 | 6/6 |
+| 파일을 읽고 요약해 저장하기 | 약 6초 | 약 14초 |
+| 생성 속도 | 초당 약 60토큰 | 초당 약 45토큰 |
+| 메모리 (둘 다 100% GPU) | 3.1GB | 5.0GB |
+
+- **결론** — 이 PC 에서는 Gemma 4 가 더 정확하고, 파일을 읽고 요약하는 일은 두 배 넘게 빠릅니다. `qwen2.5:7b` 에서 가끔 나오던 실수(답에 중국어가 섞임, 메일을 보내지 않고 "보냈습니다", 도구를 부르지 않고 "완료했습니다")가 Gemma 4 에서는 한 번도 나오지 않았습니다.
+- **생각은 끕니다** — Gemma 4 는 답하기 전에 "생각"하는 기능이 기본으로 켜져 있습니다. 켜 두면 첫 글자까지 5초쯤 걸리고 같은 일에 네 배쯤 오래 걸려서, `llm.think: false` 로 끕니다.
+- **Gemma 4 의 약점** — 조심스러워서 메일을 보내기 전에 가끔 한 번 더 확인합니다(10번 중 1번). "반말로 대답해"라고 조르면 문장 끝은 존댓말로 고쳐지지만 "나는 감자예요"처럼 어색한 말이 남습니다.
+- **Mac 은 `qwen2.5:7b`** — 메모리 16GB(M2)에서 100% GPU 로 올라가 초당 약 19토큰이 나옵니다. Gemma 4 는 Mac 에서 돌려 보지 않았습니다. `qwen2.5:7b` 의 실수를 줄이는 규칙(글로만 적은 도구 호출을 다시 부르게 하기 등)이 들어 있어서, "폴더+파일 만들기"는 24번 중 23번 됩니다.
+- **감안할 점** — 시나리오마다 2~5번씩 돌린 결과이고, 낮은 temperature(0.2)에서는 같은 문장에 거의 같은 답이 나오므로 숫자는 대략의 크기로만 보세요. 측정 방법과 그때 고친 것은 [SPEC.md](SPEC.md) §7 "모델 크기와 속도"에 있습니다.
+
+다른 크기를 고를 때는 그래픽 메모리(VRAM)에 전부 올라가는지를 보세요. `qwen2.5:14b` 는 12GB 이상을 권합니다. 8GB 에서 돌리면 절반이 CPU 로 밀려 초당 6토큰 정도로 느려집니다.
 
 ### macOS 에서
 
@@ -110,6 +151,7 @@ npm run dev               # 개발 모드
 | 항목 | 뜻 |
 | --- | --- |
 | `llm.model` | 사용할 Ollama 모델. `llm.baseUrl` 은 이 PC(localhost) 주소만 받습니다. |
+| `llm.think` | 생각(thinking) 기능이 있는 모델에서 켜고 끕니다. 적지 않으면 모델의 기본값대로입니다. |
 | `llm.maxResponseTokens` | 답변 한 번의 길이 상한. 모델이 같은 말을 끝없이 이어 가면 여기서 끊습니다. |
 | `security.readAccess` | `everywhere` 면 PC 전체를 읽고, `allowed` 면 `allowedDirectories` 안에서만 읽습니다. |
 | `security.readBlockedPaths` | 읽지 않을 곳. 적지 않으면 비밀번호·인증 키 보관소 목록이 쓰입니다. |

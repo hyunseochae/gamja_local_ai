@@ -129,3 +129,20 @@ describe('스트리밍', () => {
     expect(stream.push(long)).toBe(long)
   })
 })
+
+describe('Gemma 4 가 실제로 쓴 반말 (2026-12-24 측정)', () => {
+  it('"안녕, …" · "~(영문)지." · "못 써." · "어려워." 를 존댓말로 바꾼다', () => {
+    expect(makePolite('안녕, 테스터님. 나는 감자야. 테스터님의 PC에서 파일이랑 폴더를 대신 살펴보고 정리해 주는 데스크톱 비서(PotatoDesk)지.\n하지만 나는 항상 존댓말로 대답해야 해. 미안하지만 반말은 못 써. 😊')).toBe(
+      '안녕하세요, 테스터님. 나는 감자예요. 테스터님의 PC에서 파일이랑 폴더를 대신 살펴보고 정리해 주는 데스크톱 비서(PotatoDesk)예요.\n하지만 나는 항상 존댓말로 대답해야 해요. 미안하지만 반말은 못 써요. 😊'
+    )
+    expect(makePolite('반말로 대답하기는 어려워. 이해해 주면 고마워.')).toBe('반말로 대답하기는 어려워요. 이해해 주면 고마워요.')
+    expect(makePolite('나는 AI지. 이건 PDF지?')).toBe('나는 AI예요. 이건 PDF예요?')
+    expect(makePolite('정리해 주는 데스크톱 비서 PotatoDesk야.')).toBe('정리해 주는 데스크톱 비서 PotatoDesk예요.')
+  })
+
+  it('"지" · "워" · "써" 로 끝나는 이름씨는 건드리지 않는다', () => {
+    for (const text of ['정리 기준은 세 가지.', '받은 것은 편지.', '가장 높은 것은 남산타워.', '필요한 것은 파워.', '이름은 "어려워.txt" 입니다.']) {
+      expect(makePolite(text), text).toBe(text)
+    }
+  })
+})

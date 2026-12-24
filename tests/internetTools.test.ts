@@ -7,7 +7,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import type { AgentEvent, ApprovalRequest } from '../src/shared/types'
-import { Agent, claimsMailSent } from '../src/main/agent'
+import { Agent, asksToSendMail, claimsMailSent } from '../src/main/agent'
 import { buildApprovalRequest } from '../src/main/approvalView'
 import { AuditLog } from '../src/main/audit'
 import { Guard, normalizeAllowedDirectories, type GuardPolicy, type InternetPolicy } from '../src/main/guard'
@@ -216,6 +216,49 @@ describe('메일은 승인 전까지 보내지 않는다', () => {
     expect(h.searches).toEqual(['감자 가격'])
     expect(h.sent).toEqual([])
     expect(h.toolResults()[1]).toContain('[보류]')
+  })
+
+  it('보내 달라고 한 메일을 두고 "보내도 될까요?" 하고 되물으면, 되묻게 두지 않고 승인 카드를 띄운다', async () => {
+    const mail = call('send_email', { to: 'you@example.com', subject: '인사', body: '안녕하세요' })
+    const h = harness([[{ content: '받는 사람: you@example.com\n내용: 안녕하세요\n이 내용으로 메일을 보내도 될까요?' }], [mail], [{ content: '메일을 보냈어요.' }]], {
+      onApproval: (request, guard) => guard.respond(request.requestId, true)
+    })
+    await h.agent.run("you@example.com 으로 '안녕하세요' 라고 메일 보내줘")
+    expect(h.approvals).toHaveLength(1)
+    expect(h.sent).toHaveLength(1)
+    expect(h.llm.seen[1].at(-1)?.content).toContain('지금 send_email 을 호출하세요')
+  })
+
+  it('되물어도 떠밀지 않는 경우: 메일을 부탁하지 않았을 때 · 모르는 것을 물을 때 · 이미 한 번 떠밀었을 때', async () => {
+    const offered = harness([[{ content: '파일을 정리했어요. 결과를 메일로 보내드릴까요?' }]])
+    await offered.agent.run('다운로드 폴더 정리해줘')
+    expect(offered.llm.seen).toHaveLength(1)
+
+    const unknown = harness([[{ content: '어느 주소로 보낼까요?' }]])
+    await unknown.agent.run('김 대리한테 메일 보내줘')
+    expect(unknown.llm.seen).toHaveLength(1)
+
+    // 사용자가 승인 카드에서 거절한 뒤에는 다시 보내라고 떠밀지 않는다
+    const refused = harness([[call('send_email', { to: 'you@example.com', subject: '인사', body: '안녕' })], [{ content: '보내지 않았어요. 다시 보내도 될까요?' }]], {
+      onApproval: (request, guard) => guard.respond(request.requestId, false)
+    })
+    await refused.agent.run('you@example.com 으로 메일 보내줘')
+    expect(refused.llm.seen).toHaveLength(2)
+    expect(refused.approvals).toHaveLength(1)
+
+    const twice = harness([[{ content: '이 내용으로 메일을 보내도 될까요?' }], [{ content: '정말 보내도 될까요?' }]])
+    await twice.agent.run('you@example.com 으로 메일 보내줘')
+    expect(twice.llm.seen).toHaveLength(2)
+    expect(twice.sent).toEqual([])
+  })
+
+  it('"보내도 될까요?" 가려내기', () => {
+    for (const text of ['이 내용으로 메일을 보내도 될까요?', '담당자분께 이 정보를 메일로 보내드릴까요?', '확인했습니다.\n`tester@example.com`으로 보내면 될까요?', '이대로 보낼까요?']) {
+      expect(asksToSendMail(text), text).toBe(true)
+    }
+    for (const text of ['어느 주소로 보낼까요?', '누구에게 보내드릴까요?', '메일을 보냈습니다.', '받는 분의 주소를 알려 주시겠어요?', '메일을 보내드리겠습니다.', '']) {
+      expect(asksToSendMail(text), text).toBe(false)
+    }
   })
 
   it('보내지 않고 "보냈다"고 답하면 화면에서 바로잡는다', async () => {

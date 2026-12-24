@@ -5,3 +5,5 @@ logs
 *.log
 *.tsbuildinfo
 .DS_Store
+# 이 컴퓨터만의 설정 (config.yaml 위에 덮어쓴다)
+config.local.yaml
