@@ -125,6 +125,8 @@ export type UiCommand =
   | { type: 'open-chat' }
   | { type: 'season-changed'; seasonOverride: SeasonOverride }
   | { type: 'overlay-changed'; overlay: OverlayState }
+  /** 감자를 땅속으로 넣는다 — 곧 창이 새 자리에 놓이고 overlay-changed 가 온다 (내려앉을 때 · 창 위와 바닥을 오갈 때) */
+  | { type: 'potato-plant' }
   /** 부르는 이름을 다시 정한다 (채팅을 열고 감자가 이름을 물어본다) */
   | { type: 'ask-name' }
   /** 메일 계정을 연결한다 (채팅을 열고 입력 칸을 보여 준다) */
@@ -158,7 +160,7 @@ export interface PotatoApi {
   disconnectMail(): Promise<MailAccountView>
   /** 감자를 집어 들었다 — 놓을 때까지 창이 커서를 따라다닌다 */
   startDrag(): void
-  /** 감자를 내려놓았다 — 그 자리에 심고 위치를 저장한다. 결과는 overlay-changed 로 온다 */
+  /** 감자를 내려놓았다 — 아래로 떨어져 바닥이나 브라우저 창 위에 박힌다. 닿으면 potato-plant, 이어서 overlay-changed 가 온다 */
   endDrag(): void
   /** 감자를 기본 자리(오른쪽 아래)로 돌려보낸다 */
   resetPosition(): void

@@ -11,6 +11,7 @@ import { POTATO_SCALE_DEFAULT, POTATO_SCALE_MAX, POTATO_SCALE_MIN } from '@share
 import { isEmailAddress } from '@shared/mail'
 import type { SeasonOverride } from '@shared/types'
 import { sanitizeUserName } from '@shared/userName'
+import { appName, DEFAULT_PERCH_APPS } from './ground'
 import { DEFAULT_READ_BLOCKED, isPathAllowed, normalizeAllowedDirectories, normalizeReadBlocked } from './guard'
 import { SEARCH_RESULTS_DEFAULT, SEARCH_RESULTS_MAX } from './webSearch'
 
@@ -93,6 +94,12 @@ export const ConfigSchema = z.object({
       potatoScale: z.number().min(POTATO_SCALE_MIN).max(POTATO_SCALE_MAX).default(POTATO_SCALE_DEFAULT),
       /** 감자가 박힌 자리의 화면 좌표 [x, y]. "auto" 면 화면 오른쪽 아래 */
       potatoPosition: z.union([z.literal('auto'), z.tuple([z.number(), z.number()])]).default('auto'),
+      /** 감자가 올라앉을 수 있는 창의 프로그램 이름(실행 파일 이름). 비우면 감자는 바닥에만 선다 */
+      perchApps: z
+        .array(z.string().trim().min(1).max(64))
+        .max(32)
+        .default(DEFAULT_PERCH_APPS)
+        .transform((names) => [...new Set(names.map(appName))]),
       /** 감자가 사용자를 부르는 이름. 비어 있으면 채팅을 처음 열 때 감자가 물어본다 */
       userName: z.string().default('')
     })

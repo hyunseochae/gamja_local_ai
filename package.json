@@ -20,6 +20,7 @@
     "@modelcontextprotocol/sdk": "^1.32.3",
     "@modelcontextprotocol/server-filesystem": "^2.5.0",
     "js-yaml": "^5.6.1",
+    "koffi": "^3.5.1",
     "nodemailer": "^11.1.0",
     "ollama": "^0.6.4",
     "zod": "^4.6.7"

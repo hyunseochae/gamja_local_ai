@@ -27,6 +27,7 @@ import winterIcon from '../../resources/tray/winter.png?asset'
 import { Agent } from './agent'
 import { AuditLog } from './audit'
 import { loadConfig, writeSeasonOverride, writeUiSetting, writeUserName } from './config'
+import { createDesktopWindows } from './desktopWindows'
 import { Guard, isInside } from './guard'
 import { createHttp } from './internet'
 import { registerIpc } from './ipc'
@@ -313,6 +314,14 @@ function start(): void {
     window,
     scale: config.ui.potatoScale,
     position: config.ui.potatoPosition === 'auto' ? null : { x: config.ui.potatoPosition[0], y: config.ui.potatoPosition[1] },
+    // 감자는 바닥이나 브라우저 창 위에만 선다. 다른 창은 자리만 읽고(제목 · 내용은 읽지 않는다) 어디에도 남기지 않는다.
+    desktop: createDesktopWindows({
+      platform: process.platform,
+      pid: process.pid,
+      toDip: (rect) => screen.screenToDipRect(null, rect)
+    }),
+    perchApps: config.ui.perchApps,
+    onPlant: () => send(IPC.command, { type: 'potato-plant' }),
     onChange: (overlay) => {
       send(IPC.command, { type: 'overlay-changed', overlay })
       if (tray) refreshTray()

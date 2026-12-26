@@ -182,6 +182,14 @@ describe('감자 크기·자리 설정', () => {
     expect(() => parseConfig({ ui: { potatoPosition: 'left' } }, dir)).toThrow()
   })
 
+  it('감자가 올라앉을 수 있는 창은 기본이 웹 브라우저들이고, 프로그램 이름은 실행 파일 이름으로 다듬는다', () => {
+    expect(parseConfig({}, dir).ui.perchApps).toEqual(expect.arrayContaining(['chrome', 'msedge', 'whale', 'firefox']))
+    expect(parseConfig({ ui: { perchApps: ['Chrome.EXE', ' msedge ', 'chrome', 'C:\\Apps\\Code.exe'] } }, dir).ui.perchApps).toEqual(['chrome', 'msedge', 'code'])
+    // 비우면 감자는 바닥에만 선다
+    expect(parseConfig({ ui: { perchApps: [] } }, dir).ui.perchApps).toEqual([])
+    expect(() => parseConfig({ ui: { perchApps: 'chrome' } }, dir)).toThrow()
+  })
+
   it('있는 줄은 값만 바꾸고 주석은 그대로 둔다', () => {
     const file = path.join(dir, 'ui-existing.yaml')
     fs.writeFileSync(file, '# 머리말\nui:\n  seasonOverride: "auto" # 계절\n  potatoScale: 0.75 # 크기\n  potatoPosition: "auto" # 자리\nllm:\n  model: "m"\n')

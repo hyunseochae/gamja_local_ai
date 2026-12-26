@@ -64,7 +64,9 @@
 * 테스트는 실제 인터넷·메일 서버에 접속하지 않는다. HTTP(`Http`)와 메일 전송(`MailTransportFactory`)을 가짜로 바꿔 끼운다 (`tests/internet.test.ts`, `tests/mail.test.ts`).
 * 프롬프트·도구 설명·떠밀기 규칙을 고치면 실제 모델로 다시 잰다. 7B 모델은 문장 하나에 행동이 달라진다 — 검색 규칙을 "~일 때만 써" 로 바꾸자 수능 날짜를 검색하지 않고 지어냈다. 인터넷 도구에서 실제로 겪은 일과 그래서 넣은 규칙은 SPEC §7 "인터넷 도구"에 있다.
 * 클릭 통과는 DOM `mouseleave` 를 믿지 않는다. Windows 에서 통과→수신 전환 직후 가짜 `mouseleave` 가 끼어들어 감자 클릭이 뒤쪽 창으로 새기 때문에, 커서 위치는 Main 이 OS 에서 직접 읽어 Renderer 에 알려 준다 (`src/main/ipc.ts`, `useClickThrough.ts`). 이 부분을 고치면 실제 마우스로 감자를 눌러 확인한다.
+* 감자는 화면 바닥과 브라우저 창의 위쪽 테두리에만 선다 (`src/main/ground.ts` · `placement.ts`, SPEC §7 "감자가 설 수 있는 곳"). 다른 프로그램의 창은 `src/main/desktopWindows.ts` 로만 읽고, 읽는 것은 자리 · 실행 파일 이름 · 창 스타일뿐이다. 창 제목 · 내용을 읽거나, 읽은 것을 로그 · 모델 · 네트워크로 내보내지 않는다. 이 부분을 고치면 화면 밖에 테스트 감자와 창을 띄워 놓기 · 따라가기 · 가려짐을 다시 확인한다.
 * **macOS 에서 지킬 것** (Windows 와 다르게 동작하는 부분. 고치면 Mac 에서 다시 확인한다)
+  * 다른 창의 자리를 읽는 것은 아직 Windows 뿐이다 (`createDesktopWindows` 가 Mac 에서는 null). Mac 에서는 감자가 바닥에만 선다. Mac 판을 붙일 때는 Mac 에서 만들고 확인한다 — 돌려 보지 못한 네이티브 호출은 앱을 통째로 죽일 수 있다.
   * 창은 `type: 'panel'` + `acceptFirstMouse` 로 만든다 (`src/main/index.ts`). 패널이어야 감자를 눌러도 쓰던 앱이 비활성화되지 않고, 채팅을 닫을 때의 `blur()` 가 키보드를 그 앱으로 돌려준다. 일반 창으로 바꾸면 첫 클릭이 창을 깨우는 데 쓰이고 포커스가 돌아가지 않는다.
   * 앱 메뉴를 없애지 않는다 (`Menu.setApplicationMenu(null)` 금지). macOS 의 ⌘C·⌘V 는 편집 메뉴 항목을 통해서만 동작한다.
   * 한글 파일 이름은 자모가 풀린 형태(NFD)로 저장될 수 있다. 경로 비교(`guard.ts` 의 `isInside`)와 이름 찾기는 NFC 로 맞춰서 하고, 모델·화면에 보여 주는 도구 결과도 NFC 로 바꾼다 (`ToolRegistry.execute`). 파일을 실제로 여는 경로는 디스크의 형태 그대로 둔다.

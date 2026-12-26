@@ -4,7 +4,8 @@
 ui:
   seasonOverride: "auto" # "auto" | "spring" | "summer" | "autumn" | "winter"
   potatoScale: 0.75 # 감자 크기 배율 (0.4 ~ 1.5, 1 = 폭 140px). 감자 우클릭 메뉴의 슬라이더로도 바꿀 수 있어요
-  potatoPosition: "auto" # 감자 자리. "auto" = 화면 오른쪽 아래. 감자를 끌어서 옮기면 [x, y] 로 저장돼요
+  potatoPosition: "auto" # 감자 자리. "auto" = 화면 오른쪽 아래. 감자를 끌어다 놓으면 바닥이나 브라우저 창 위에 내려앉고 [x, y] 로 저장돼요
+  perchApps: ["chrome", "msedge", "whale", "firefox", "brave", "opera", "vivaldi", "arc"] # 감자가 올라앉을 수 있는 창 (프로그램 실행 파일 이름). [] 로 비우면 바닥에만 있어요
   userName: "" # 감자가 부르는 이름. 비워 두면 채팅을 처음 열 때 감자가 물어보고 여기에 저장해요 (감자 메뉴의 "부르는 이름 바꾸기"로도 바꿀 수 있어요)
 
 llm:

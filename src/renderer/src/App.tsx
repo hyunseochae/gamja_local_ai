@@ -58,7 +58,7 @@ export default function App(): React.JSX.Element {
   const [overlay, setOverlay] = useState<OverlayState>(INITIAL_OVERLAY)
   const potato = useMemo(() => potatoSize(overlay.potatoScale), [overlay.potatoScale])
   const { layout } = overlay
-  /** 감자를 집어 들고 옮기는 중 / 내려놓아 새 자리에 심는 중 */
+  /** 감자를 집어 들고 옮기는 중(놓은 뒤 땅까지 떨어지는 동안도) / 땅에 닿아 새 자리에 심는 중 */
   const [dragging, setDragging] = useState(false)
   const [planting, setPlanting] = useState(false)
   const plantTimer = useRef(0)
@@ -143,12 +143,20 @@ export default function App(): React.JSX.Element {
           setMailSetup(true)
           setOpen(true)
         } else if (command.type === 'season-changed') setSeasonOverride(command.seasonOverride)
-        else if (command.type === 'overlay-changed') {
+        else if (command.type === 'potato-plant') {
+          // 땅에 닿았다(또는 창 위와 바닥을 오간다) → 땅속으로 쏙. 곧 Main 이 창을 새 자리에 놓고 overlay-changed 를 보낸다.
+          setDragging(false)
+          setPlanting(true)
+          // 그 응답이 오지 않더라도 감자가 땅속에 갇히지 않게 한다
+          window.clearTimeout(plantTimer.current)
+          plantTimer.current = window.setTimeout(() => setPlanting(false), 900)
+        } else if (command.type === 'overlay-changed') {
           // 슬라이더를 움직이는 중에는 한 박자 늦게 도착한 옛 배율로 되돌아가지 않게 한다
           const sliding = Date.now() - scaledAt.current < 400
           setOverlay((current) => (sliding ? { ...command.overlay, potatoScale: current.potatoScale } : command.overlay))
           // 창이 새 자리에 놓였다 → 땅속에 있던 감자가 다시 올라온다
           window.clearTimeout(plantTimer.current)
+          setDragging(false)
           setPlanting(false)
         }
       }),
@@ -165,12 +173,14 @@ export default function App(): React.JSX.Element {
   }, [])
 
   const endDrag = useCallback(() => {
-    setDragging(false)
-    setPlanting(true)
+    // 놓은 감자는 들린 모습 그대로 땅(바닥이나 브라우저 창 위)까지 떨어진다. 닿으면 Main 이 potato-plant 를 보낸다.
     window.potato.endDrag()
-    // Main 의 응답(overlay-changed)이 오지 않더라도 감자가 땅속에 갇히지 않게 한다
+    // 그 신호가 오지 않더라도 감자가 들린 채로 남지 않게 한다
     window.clearTimeout(plantTimer.current)
-    plantTimer.current = window.setTimeout(() => setPlanting(false), 900)
+    plantTimer.current = window.setTimeout(() => {
+      setDragging(false)
+      setPlanting(false)
+    }, 1500)
   }, [])
 
   /** "뭐라고 불러 드릴까요?" 에 한 대답을 저장한다. 문제가 있으면 그 안내 문구를, 잘 됐으면 null 을 돌려준다. */
