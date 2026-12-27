@@ -69,7 +69,7 @@ function searchRule(context: PromptContext): string {
     context.readEverywhere && context.home
       ? `사용자가 폴더를 말하지 않았으면 path 에 홈 폴더(${context.home})를 적어서 그 아래 전체에서 찾아.`
       : '사용자가 폴더를 말하지 않았으면 위의 다룰 수 있는 폴더에서 찾아.'
-  return `파일이 어디 있는지 모르거나 찾아 달라는 말을 들으면, 어느 폴더인지 되묻지 말고 바로 search_files 로 이름을 찾아. ${where} pattern 에는 이름에 들어 있을 글자만 적어 (예: "대학교가 들어간 파일" → 대학교).`
+  return `파일이나 폴더가 어디 있는지 모르거나 찾아 달라는 말을 들으면, 어느 폴더인지 되묻지 말고 바로 search_files 로 이름을 찾아. ${where} pattern 에는 이름에 들어 있을 글자만 적어 (예: "대학교가 들어간 파일" → 대학교).`
 }
 
 function describeScopes(context: PromptContext): string {

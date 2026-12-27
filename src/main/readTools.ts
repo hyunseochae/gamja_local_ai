@@ -131,38 +131,140 @@ function descendFilter(platform: NodeJS.Platform, home: string): (full: string, 
   }
 }
 
+/** 견주기 전에 맞추는 꼴: 완성형(NFC) · 소문자, 띄어쓰기와 낱말을 잇는 기호(_ - . , 괄호 따위)는 뺀다 */
+const nameKey = (text: string): string => text.normalize('NFC').toLowerCase().replace(/[\s_\-.,·()[\]{}'"]+/g, '')
+
+/** 이름이 아니라 종류를 가리키는 말. 다른 낱말과 함께 오면 견주지 않는다 ("보고서 파일" → 보고서) */
+const KIND_WORDS = new Set(['폴더', '파일', '디렉토리', '디렉터리', 'folder', 'folders', 'file', 'files', 'directory'])
+
+const ROMAN_LEAD = ['g', 'kk', 'n', 'd', 'tt', 'r', 'm', 'b', 'pp', 's', 'ss', '', 'j', 'jj', 'ch', 'k', 't', 'p', 'h']
+const ROMAN_VOWEL = ['a', 'ae', 'ya', 'yae', 'eo', 'e', 'yeo', 'ye', 'o', 'wa', 'wae', 'oe', 'yo', 'u', 'wo', 'we', 'wi', 'yu', 'eu', 'ui', 'i']
+const ROMAN_TAIL = ['', 'k', 'k', 'k', 'n', 'n', 'n', 't', 'l', 'k', 'm', 'l', 'l', 'l', 'p', 'l', 'm', 'p', 'p', 't', 't', 'ng', 't', 't', 'k', 't', 'p', 't']
+
 /**
- * 이름 패턴 → 이름 판별식. 패턴의 글자가 **이름 어디에든** 들어 있으면 맞는 것으로 본다.
- *  - "회의" · "대학교*" · "*대학교" · "*대학교*" · "대학교.*" → 이름에 그 글자가 든 것 (앞뒤에 무엇이 붙어 있든)
- *  - "*.pdf" · ".pdf" → 확장자가 pdf 인 것 (이름의 끝에 맞춘다)
- *  - "보고서*.pdf" → "보고서" 가 들어 있고 .pdf 로 끝나는 것
+ * 한글 낱말을 로마자로 적은 꼴 ("감자" → "gamja"). 한글 이름을 로마자로 적어 둔 폴더(gamja_ai)를 한글로 불러도 찾게 한다.
+ * 글자마다 그대로 옮긴다(소리가 바뀌는 규칙은 따르지 않는다). 두 글자 이상의 한글 낱말만 옮기고, 너무 짧으면(3자 이하) 아무 이름에나 맞으므로 쓰지 않는다.
+ */
+export function romanize(word: string): string | null {
+  if (!/^[가-힣]{2,}$/.test(word)) return null
+  let out = ''
+  for (const char of word) {
+    const index = char.charCodeAt(0) - 0xac00
+    out += ROMAN_LEAD[Math.floor(index / 588)] + ROMAN_VOWEL[Math.floor((index % 588) / 28)] + ROMAN_TAIL[index % 28]
+  }
+  return out.length >= 4 ? out : null
+}
+
+interface NameQuery {
+  /** 견줄 낱말들 (nameKey 꼴). 비어 있으면 이름은 무엇이든 된다 */
+  terms: { key: string; roman: string | null }[]
+  /** 이름이 이 확장자로 끝나야 한다 (".pdf"). 없으면 null */
+  extension: string | null
+  /** 사용자가 말한 이름이 아니라 모델이 덧붙인 다른 표기(영어 이름)다. 같은 만큼 맞아도 한 단계 아래로 친다 */
+  alias?: boolean
+}
+
+/** 쉼표나 | 로 나눈 한 갈래를 낱말과 확장자로 푼다. 견줄 것이 없는 갈래(빈 글 · 기호뿐)는 null */
+function parseQuery(raw: string): NameQuery | null {
+  // "**/*.pdf" 처럼 경로가 붙어 오면 마지막 부분만 이름 패턴으로 쓴다
+  let text = (raw.split(/[\\/]/).pop() ?? '').trim()
+  if (text === '') return null
+  // "대학교.*" 의 ".*" 는 "확장자는 무엇이든" 이라는 뜻이다
+  text = text.replace(/\.\*$/, '')
+  // 끝이 확장자인 패턴("*.pdf" · ".pdf" · "보고서*.pdf")만 이름의 끝에 맞춘다
+  let extension: string | null = null
+  const tail = /(?:^|[*?])\s*(\.[a-z0-9]{1,8})$/i.exec(text)
+  if (tail) {
+    extension = tail[1].toLowerCase()
+    text = text.slice(0, tail.index)
+  }
+  const wildcard = /[*?]/.test(text) || extension !== null
+  let keys = text
+    .split(/[\s*?]+/)
+    .map(nameKey)
+    .filter((key) => key !== '')
+  if (keys.some((key) => !KIND_WORDS.has(key))) keys = keys.filter((key) => !KIND_WORDS.has(key))
+  if (keys.length === 0 && !wildcard) return null
+  return { terms: keys.map((key) => ({ key, roman: romanize(key) })), extension }
+}
+
+/** 통째로 맞음 · 낱말이 모두 맞음 · 다른 표기(영어 이름)로 맞았을 때 깎는 점수 · 찾은 것으로 치는 가장 낮은 점수 */
+const WHOLE = 3
+const ALL_WORDS = 2
+const ALIAS_PENALTY = 0.5
+const FOUND = ALL_WORDS - ALIAS_PENALTY
+
+/**
+ * 이름 패턴 → 이름이 얼마나 맞는지 매기는 함수.
+ *   3 = 낱말들이 이름에 그대로 이어서 들어 있다, 2 = 낱말이 (순서 · 자리와 상관없이) 모두 들어 있다,
+ *   0 초과 1 미만 = 낱말 가운데 일부만 들어 있다 (맞은 낱말의 글자 수 비율), 0 = 아니다.
+ *   also(같은 이름의 영어 표기)로 맞은 것은 0.5 를 깎는다 (2.5 · 1.5). 1.5 이상이면 찾은 것이다.
+ *
+ * 패턴은 "이름에 들어 있을 낱말"로 본다.
+ *  - "회의" · "대학교*" · "*대학교" · "대학교.*" → 이름 어디에든 그 글자가 든 것 (앞뒤에 무엇이 붙어 있든)
+ *  - "기사 기출문제" → 두 낱말이 모두 든 것 ("2022년 기사필기 기출문제"). 사이에 다른 말이 끼어 있어도 된다
+ *  - "*.pdf" · ".pdf" → 확장자가 pdf 인 것 (이름의 끝에 맞춘다), "보고서*.pdf" → "보고서" 가 들어 있고 .pdf 로 끝나는 것
+ *  - "게임허브, gamehub" → 쉼표(또는 |)로 나눈 것 가운데 하나라도 맞는 것
  * 별표를 "여기서 시작한다 · 여기서 끝난다" 로 엄격하게 풀지 않는다.
  * 실측(gemma4:e4b, Mac): "대학교가 포함된 파일 찾아줘" 에 모델이 "대학교*" 로 찾아, 다운로드 폴더에 그런 이름이 14개 있는데
- * 하나도 찾지 못했다 — 모두 "○○대학교 …" 꼴이라 "대학교" 로 시작하지 않았다. "강원대학교*" 도 앞에 "(붙임)" 이 붙은 이름을 놓쳤다.
+ * 하나도 찾지 못했다 — 모두 "○○대학교 …" 꼴이라 "대학교" 로 시작하지 않았다.
+ * 낱말을 이어 붙인 글자가 그대로 있어야 맞는 것으로 보던 때에는, 모델이 사용자의 말을 통째로 넣은 "기사 기출문제" 가
+ * "2022년 기사필기 기출문제" 폴더를 찾지 못했다 (실제 폴더 8개를 찾게 해서 1개만 찾았다).
  * 찾기는 읽기만 하는 일이라, 조금 넘치게 찾는 편이 있는 파일을 없다고 하는 것보다 낫다.
  *
- * 이름은 완성형(NFC)으로 맞춰서 견준다: macOS 에서 만든 파일은 한글 이름이 자모로 풀려(NFD) 있어서
- * 그대로는 "회의" 같은 패턴에 맞지 않는다. 띄어쓰기도 견주지 않는다 ("강원 대학교" 로 "강원대학교.pdf" 를 찾는다).
+ * 견줄 때는 완성형(NFC) · 소문자로 맞추고 띄어쓰기와 _ - . 같은 기호는 보지 않는다: macOS 에서 만든 파일은 한글 이름이
+ * 자모로 풀려(NFD) 있고, "coding test" 로 "coding_test" 를, "강원 대학교" 로 "강원대학교.pdf" 를 찾아야 한다.
+ * 한글 낱말은 로마자로 적은 꼴로도 견준다 ("감자" → gamja_ai).
  */
+export function nameScorer(rawPattern: string, also = ''): (name: string) => number {
+  const parse = (text: string): NameQuery[] => text.normalize('NFC').split(/[,|]/).map(parseQuery).filter((query) => query !== null)
+  const queries = parse(rawPattern)
+  if (queries.length === 0) return () => ALL_WORDS
+  // 같은 이름의 다른 표기(영어 이름): 하나만 맞아도 찾는다. 확장자를 따로 적지 않았으면 원래 패턴의 확장자를 따른다
+  // ("보고서*.pdf" 를 "report" 로도 찾을 때 report.docx 까지 나오지 않게)
+  const extensions = new Set(queries.map((query) => query.extension))
+  const shared = extensions.size === 1 ? queries[0].extension : null
+  // 패턴에 이미 든 글자뿐인 표기는 버린다: 다른 이름이 아니라 같은 이름을 줄여 적은 것이라, 넣으면 엉뚱한 이름까지 찾는다
+  // (실측 gemma4:e4b: 없는 이름 "없는이름xyz" 에 영어 칸을 "xyz" 로 채워 XYZC3076.JPG 를 찾았다고 답했다)
+  const said = queries.map((query) => query.terms.map((term) => term.key).join(' ')).join(' ')
+  for (const query of parse(also)) {
+    if (query.terms.length === 0 || query.terms.every((term) => said.includes(term.key))) continue
+    queries.push({ terms: query.terms, extension: query.extension ?? shared, alias: true })
+  }
+  return (name) => {
+    const plain = name.normalize('NFC').toLowerCase().trimEnd()
+    const key = nameKey(plain)
+    let best = 0
+    for (const { terms, extension, alias } of queries) {
+      const penalty = alias ? ALIAS_PENALTY : 0
+      if (extension !== null && !plain.endsWith(extension)) continue
+      if (terms.length === 0) return ALL_WORDS
+      let missed = 0
+      let matched = 0
+      let total = 0
+      for (const term of terms) {
+        total += term.key.length
+        if (key.includes(term.key) || (term.roman !== null && key.includes(term.roman))) {
+          // 한 글자짜리 낱말("팀")만 맞은 이름은 비슷한 이름으로 치지 않는다 (아무 이름에나 들어 있다)
+          if (term.key.length >= 2) matched += term.key.length
+        } else {
+          missed++
+        }
+      }
+      if (missed === 0) {
+        best = Math.max(best, (key.includes(terms.map((term) => term.key).join('')) ? WHOLE : ALL_WORDS) - penalty)
+      } else if (matched > 0) {
+        best = Math.max(best, (matched / total) * 0.99)
+      }
+    }
+    return best
+  }
+}
+
+/** 이름이 패턴에 맞는가 (낱말이 모두 들어 있는가) */
 export function nameMatcher(rawPattern: string): (name: string) => boolean {
-  const squeeze = (text: string): string => text.normalize('NFC').replace(/\s+/g, '')
-  // "**/*.pdf" 처럼 경로가 붙어 오면 마지막 부분만 이름 패턴으로 쓴다
-  let pattern = squeeze(rawPattern.split(/[\\/]/).pop() ?? '')
-  // "대학교.*" 의 ".*" 는 "확장자는 무엇이든" 이라는 뜻이다
-  pattern = pattern.replace(/\.\*$/, '')
-  if (pattern.replace(/\*/g, '') === '') return () => true
-  // 확장자만 적은 것(".pdf")은 "*.pdf" 다
-  if (/^\.[a-z0-9]{1,8}$/i.test(pattern)) pattern = `*${pattern}`
-  // 끝이 확장자인 패턴("*.pdf" · "보고서*.pdf")만 이름의 끝에 맞춘다
-  const tail = pattern.slice(Math.max(pattern.lastIndexOf('*'), pattern.lastIndexOf('?')) + 1)
-  const endsWithExtension = /[*?]/.test(pattern) && /^\.[a-z0-9]{1,8}$/i.test(tail)
-  const source = pattern
-    .replace(/^\*+|\*+$/g, '')
-    .replace(/[.+^${}()|[\]\\]/g, '\\$&')
-    .replace(/\*+/g, '.*')
-    .replace(/\?/g, '.')
-  const expression = new RegExp(endsWithExtension ? `${source}$` : source, 'i')
-  return (name) => expression.test(squeeze(name))
+  const score = nameScorer(rawPattern)
+  return (name) => score(name) >= FOUND
 }
 
 export interface SearchOptions {
@@ -175,16 +277,31 @@ export interface SearchOptions {
   platform?: NodeJS.Platform
   /** 홈 폴더 (macOS 에서 ~/Library 를 건너뛴다). 생략하면 os.homedir() */
   home?: string
+  /** 같은 이름의 다른 표기 (모델이 적어 준 영어 이름). pattern 이나 이것 가운데 하나만 맞아도 찾는다 */
+  also?: string
 }
 
-/** root 와 그 하위 폴더에서 이름이 pattern 에 맞는 파일·폴더를 찾는다. 심볼릭 링크는 따라가지 않는다. */
+/** 낱말이 일부만 맞는 이름은 이만큼만 보여 준다 */
+const PARTIAL_LIMIT = 15
+/** 파일도 함께 찾았을 때 폴더에 내주는 자리의 비율. 폴더가 목록을 다 차지해 파일이 밀려나지 않게 한다 */
+const FOLDER_SHARE = 0.4
+
+/**
+ * root 와 그 하위 폴더에서 이름이 pattern 에 맞는 파일·폴더를 찾는다. 심볼릭 링크는 따라가지 않는다.
+ * 낱말이 모두 든 이름이 하나도 없으면, 일부만 든 이름을 "비슷한 것"으로 보여 준다.
+ */
 export async function searchFiles(root: string, pattern: string, options: SearchOptions): Promise<ToolResult> {
   const { canRead, now, limit = SEARCH_LIMIT, budgetMs = SEARCH_BUDGET_MS } = options
-  const matches = nameMatcher(pattern)
+  const also = (options.also ?? '').trim()
+  const score = nameScorer(pattern, also)
+  // 결과의 첫 줄에 무엇으로 찾았는지 적는다 (영어 이름으로도 찾았으면 함께)
+  const sought = also !== '' && nameKey(also) !== nameKey(pattern) ? `${pattern}" · "${also}` : pattern
   const mayDescend = descendFilter(options.platform ?? process.platform, options.home ?? os.homedir())
   const deadline = Date.now() + budgetMs
   const queue = [root]
-  const found: { full: string; isDir: boolean }[] = []
+  type Hit = { full: string; isDir: boolean; score: number }
+  const found: Hit[] = []
+  const partial: Hit[] = []
   let visited = 0
   let cut: 'time' | 'count' | null = null
 
@@ -215,14 +332,20 @@ export async function searchFiles(root: string, pattern: string, options: Search
       const full = path.join(dir, entry.name)
       const isDir = entry.isDirectory()
       if (!isDir && !entry.isFile()) continue // 링크·장치 등은 건너뛴다
-      if (matches(entry.name) && canRead(full)) found.push({ full, isDir })
+      const points = score(entry.name)
+      if (points >= FOUND) {
+        if (canRead(full)) found.push({ full, isDir, score: points })
+      } else if (points > 0 && partial.length < SEARCH_COLLECT_LIMIT && canRead(full)) {
+        partial.push({ full, isDir, score: points })
+      }
       if (isDir && mayDescend(full, entry.name) && canRead(full)) queue.push(full)
     }
   }
 
+  const exact = found.length > 0
   const detailed = (
     await Promise.all(
-      found.map(async (item) => {
+      (exact ? found : partial).map(async (item) => {
         try {
           const stat = await fs.promises.lstat(item.full)
           return { ...item, size: stat.size, when: new Date(Math.max(stat.birthtimeMs, stat.mtimeMs)) }
@@ -232,13 +355,25 @@ export async function searchFiles(root: string, pattern: string, options: Search
       })
     )
   ).filter((item) => item !== null)
-  detailed.sort((a, b) => b.when.getTime() - a.when.getTime())
+  // 더 잘 맞는 것부터, 같으면 최근 것부터
+  detailed.sort((a, b) => b.score - a.score || b.when.getTime() - a.when.getTime())
 
-  const lines = [`"${pattern}" 찾기: ${root} 아래에서 ${detailed.length}개${cut === 'count' ? ' 이상' : ''} 찾음`]
-  for (const item of detailed.slice(0, limit)) {
+  // 폴더를 먼저 보여 준다. 파일도 있으면 폴더가 자리를 다 차지하지 않게 나눠 준다
+  const room = exact ? limit : Math.min(limit, PARTIAL_LIMIT)
+  const folders = detailed.filter((item) => item.isDir)
+  const files = detailed.filter((item) => !item.isDir)
+  const folderRoom = Math.max(Math.min(folders.length, Math.ceil(room * FOLDER_SHARE)), room - files.length)
+  const shown = [...folders.slice(0, folderRoom), ...files.slice(0, Math.max(room - Math.min(folders.length, folderRoom), 0))]
+
+  const count = [folders.length > 0 ? `폴더 ${folders.length}개` : '', files.length > 0 ? `파일 ${files.length}개` : ''].filter(Boolean).join(' · ')
+  const lines: string[] = []
+  if (exact) lines.push(`"${sought}" 찾기: ${root} 아래에서 ${detailed.length}개${cut === 'count' ? ' 이상' : ''} 찾음 (${count})`)
+  else if (detailed.length > 0) lines.push(`"${sought}" 찾기: ${root} 아래에 낱말이 모두 든 이름은 없습니다. 낱말 일부만 든 비슷한 이름 ${detailed.length}개 (${count}):`)
+  else lines.push(`"${sought}" 찾기: ${root} 아래에서 0개 찾음`)
+  for (const item of shown) {
     lines.push(item.isDir ? `[DIR] ${item.full}  (${formatWhen(item.when, now)})` : `[FILE] ${item.full}  (${formatSize(item.size)}, ${formatWhen(item.when, now)})`)
   }
-  if (detailed.length > limit) lines.push(`… 더 오래된 ${detailed.length - limit}개는 생략했습니다.`)
+  if (detailed.length > shown.length) lines.push(`… 나머지 ${detailed.length - shown.length}개는 생략했습니다.`)
   if (cut === 'time') lines.push(`시간이 오래 걸려 폴더 ${visited}개까지만 살펴봤습니다. 더 좁은 폴더를 지정해서 다시 찾아보세요.`)
   if (cut === 'count') lines.push('너무 많아서 여기까지만 찾았습니다. 패턴이나 폴더를 좁혀 보세요.')
   if (detailed.length === 0 && cut === null) lines.push('맞는 파일이 없습니다.')

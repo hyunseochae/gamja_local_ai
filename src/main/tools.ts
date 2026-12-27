@@ -427,7 +427,7 @@ export function createBuiltinTools(deps: BuiltinDependencies): BuiltinTool[] {
       name: 'search_files',
       source: 'builtin',
       traits: { readOnly: true, destructive: false },
-      description: '폴더와 그 하위 폴더 전체에서 이름으로 파일·폴더를 찾는다(내용 검색 아님). 어디 있는지 모르는 파일을 찾을 때 쓴다.',
+      description: '폴더와 그 하위 폴더 전체에서 이름으로 파일·폴더를 찾는다(내용 검색 아님). 어디 있는지 모르는 파일이나 폴더를 찾을 때 쓴다.',
       parameters: {
         type: 'object',
         properties: {
@@ -438,12 +438,19 @@ export function createBuiltinTools(deps: BuiltinDependencies): BuiltinTool[] {
                 ? `찾기 시작할 폴더의 절대 경로. 사용자가 폴더를 말하지 않았으면 홈 폴더 ${deps.home} 를 적는다 (그 아래 전체에서 찾는다)`
                 : '찾기 시작할 폴더의 절대 경로'
           },
-          pattern: { type: 'string', description: '이름에 들어 있는 글자. 예: "대학교"(이름 어디에든 그 글자가 든 것), "*.pdf"(확장자가 pdf 인 것)' }
+          pattern: { type: 'string', description: '이름에 들어 있을 낱말. 예: "대학교"(이름 어디에든 그 글자가 든 것), "기사 기출문제"(두 낱말이 모두 든 것), "*.pdf"(확장자가 pdf 인 것)' },
+          english: { type: 'string', description: '같은 이름을 영어로 적은 것. 이름이 영어로 저장돼 있어도 찾도록 함께 찾는다. 예: 게임허브 → "gamehub", 자료구조 → "data structure"' }
         },
-        required: ['path', 'pattern']
+        required: ['path', 'pattern', 'english']
       },
       run(args) {
-        return searchFiles(String(args.path ?? ''), String(args.pattern ?? '*'), { canRead, now: now(), platform: deps.platform, home: deps.home })
+        return searchFiles(String(args.path ?? ''), String(args.pattern ?? '*'), {
+          canRead,
+          now: now(),
+          platform: deps.platform,
+          home: deps.home,
+          also: typeof args.english === 'string' ? args.english : undefined
+        })
       }
     },
     {
