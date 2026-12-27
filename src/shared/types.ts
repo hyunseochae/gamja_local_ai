@@ -38,6 +38,15 @@ export type ToolKind =
   | 'mail'
   | 'other'
 
+/** 승인 카드에서 사용자가 고를 수 있거나 고칠 수 있는 항목 (지금은 메일뿐이다) */
+export type ApprovalField = 'from' | 'subject' | 'body'
+
+/**
+ * 승인 카드에서 사용자가 고른 것 · 고친 것. 없는 항목은 카드에 보인 그대로다.
+ * 승인과 함께 Main 으로 가고, 가드가 다시 검사한 뒤에 실행 티켓에 담긴다 (guard.ts 의 reviseEmail).
+ */
+export type ApprovalEdits = Partial<Record<ApprovalField, string>>
+
 export type ApprovalDetail =
   | { kind: 'path'; label: string; value: string }
   | { kind: 'code'; label: string; value: string; note?: string }
@@ -45,6 +54,10 @@ export type ApprovalDetail =
   | { kind: 'text'; label: string; value: string; note?: string }
   | { kind: 'diff'; label: string; removed: string; added: string }
   | { kind: 'warning'; value: string }
+  /** 사용자가 승인하기 전에 골라야 하는 값 (보내는 메일 계정). value 가 비어 있으면 고르기 전에는 승인할 수 없다 */
+  | { kind: 'choice'; field: ApprovalField; label: string; options: string[]; value: string }
+  /** 사용자가 승인하기 전에 고칠 수 있는 글 (메일 제목 · 본문). 잘리지 않은 전체를 담는다 */
+  | { kind: 'input'; field: ApprovalField; label: string; value: string; multiline: boolean; max: number }
 
 /** 채팅창 승인 카드에 그릴 내용. Main 이 만들어 Renderer 로 보낸다. */
 export interface ApprovalRequest {
@@ -93,7 +106,8 @@ export interface Bootstrap {
   /** 켜져 있는 인터넷 도구. 하나라도 켜져 있으면 화면의 "이 PC 밖으로 나가지 않아요" 문구가 바뀐다 */
   internet: InternetTools
   /** 연결된 메일 계정 (비밀번호는 담기지 않는다) */
-  mail: MailAccountView
+  /** 연결된 메일 계정들 */
+  mail: MailAccountView[]
   configPath: string | null
   /** 설정 파일에 문제가 있으면 그 설명. 이때 에이전트는 실행되지 않는다. */
   configError?: string
@@ -144,6 +158,12 @@ export type UserNameResult = { ok: true; name: string } | { ok: false; error: st
 export type CursorPoint = { x: number; y: number } | null
 
 /** preload 가 window.potato 로 노출하는 API */
+/**
+ * 답 속의 링크를 눌렀을 때의 결과.
+ * confirm 이 오면 아직 열지 않은 것이다: 주소를 보여 주고 사용자가 확인하면 confirmed 로 다시 부른다.
+ */
+export type OpenLinkResult = { ok: true } | { ok: false; confirm: { url: string; host: string } } | { ok: false; error: string }
+
 export interface PotatoApi {
   setIgnoreMouseEvents(ignore: boolean): void
   /** 채팅을 닫을 때, 키보드 포커스를 원래 쓰던 앱으로 돌려준다 */
@@ -157,7 +177,10 @@ export interface PotatoApi {
   setUserName(answer: string): Promise<UserNameResult>
   /** 메일 계정으로 실제 로그인해 보고, 되면 저장한다. 비밀번호는 이 호출로만 Main 에 건너가고 돌아오지 않는다 */
   connectMail(request: MailConnectRequest): Promise<MailConnectResult>
-  disconnectMail(): Promise<MailAccountView>
+  /** 그 주소의 계정 연결을 끊는다. 남은 계정들을 돌려준다 */
+  disconnectMail(address: string): Promise<MailAccountView[]>
+  /** 답 속의 링크를 기본 브라우저로 연다. 열어도 되는 주소인지는 Main 이 가린다 (src/main/links.ts) */
+  openLink(href: string, confirmed?: boolean): Promise<OpenLinkResult>
   /** 감자를 집어 들었다 — 놓을 때까지 창이 커서를 따라다닌다 */
   startDrag(): void
   /** 감자를 내려놓았다 — 아래로 떨어져 바닥이나 브라우저 창 위에 박힌다. 닿으면 potato-plant, 이어서 overlay-changed 가 온다 */
@@ -167,7 +190,8 @@ export interface PotatoApi {
   sendMessage(text: string): Promise<SendResult>
   abort(): void
   resetConversation(): void
-  respondApproval(requestId: string, approved: boolean): void
+  /** edits = 승인 카드에서 고른 보내는 계정 · 고친 제목과 본문 (메일). 가드가 다시 검사한다 */
+  respondApproval(requestId: string, approved: boolean, edits?: ApprovalEdits): void
   quit(): void
   onAgentEvent(listener: (event: AgentEvent) => void): () => void
   onApprovalRequest(listener: (request: ApprovalRequest) => void): () => void

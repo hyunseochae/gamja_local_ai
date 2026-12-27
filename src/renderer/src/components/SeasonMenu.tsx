@@ -51,9 +51,9 @@ interface SeasonMenuProps {
   onNewChat: () => void
   /** 부르는 이름을 다시 정한다 */
   onRename: () => void
-  /** 연결된 메일 주소. 연결되지 않았으면 빈 문자열, 메일 도구가 꺼져 있으면 null (항목을 숨긴다) */
-  mailAddress: string | null
-  /** 메일 계정을 연결하거나 바꾼다 */
+  /** 연결된 메일 주소들. 메일 도구가 꺼져 있으면 null (항목을 숨긴다) */
+  mailAccounts: string[] | null
+  /** 메일 계정을 연결하거나 끊는다 */
   onMailSetup: () => void
   onQuit: () => void
   onClose: () => void
@@ -78,7 +78,7 @@ export function SeasonMenu({
   onResetPosition,
   onNewChat,
   onRename,
-  mailAddress,
+  mailAccounts,
   onMailSetup,
   onQuit,
   onClose
@@ -206,11 +206,11 @@ export function SeasonMenu({
           부르는 이름 바꾸기
         </button>
       )}
-      {mailAddress !== null && (
+      {mailAccounts !== null && (
         <button
           type="button"
           role="menuitem"
-          title={mailAddress === '' ? '감자가 메일을 보낼 계정을 연결해요' : `지금은 ${mailAddress} 로 보내요`}
+          title={mailAccounts.length === 0 ? '감자가 메일을 보낼 계정을 연결해요' : `연결된 계정: ${mailAccounts.join(', ')}`}
           onClick={() => {
             onMailSetup()
             onClose()
@@ -218,7 +218,7 @@ export function SeasonMenu({
           className={MENU_ITEM}
         >
           <Mail size={14} />
-          {mailAddress === '' ? '메일 계정 연결' : '메일 계정 바꾸기'}
+          {mailAccounts.length === 0 ? '메일 계정 연결' : '메일 계정 관리'}
         </button>
       )}
       <button

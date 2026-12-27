@@ -1,5 +1,6 @@
 /**
  * 감사 로그 — 모든 도구 호출(실행·차단·거절)을 logs/audit.log 에 한 줄 JSON 으로 남긴다.
+ * 사용자가 답 속의 링크를 눌러 브라우저로 연 주소도 open_link 로 남긴다 (auto = 바로 열림, approved = 주소를 확인한 뒤 열림).
  * 로컬 파일에만 기록하며 어디로도 전송하지 않는다.
  */
 import fs from 'node:fs'

@@ -4,6 +4,7 @@ import {
   DEFAULT_PERCH_APPS,
   findLedges,
   floorAnchor,
+  isMorphing,
   land,
   ledgeAt,
   ledgesOfWindow,
@@ -37,6 +38,35 @@ describe('프로그램 이름', () => {
     expect(appName('C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe')).toBe('chrome')
     expect(appName('MSEdge.EXE')).toBe('msedge')
     expect(appName('  whale  ')).toBe('whale')
+  })
+
+  it('macOS 에서는 실행 파일이 아니라 앱 이름으로 부르고, 브라우저는 Windows 와 같은 이름이 된다', () => {
+    expect(appName('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome')).toBe('chrome')
+    expect(appName('/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge')).toBe('msedge')
+    expect(appName('/Applications/Brave Browser.app/Contents/MacOS/Brave Browser')).toBe('brave')
+    expect(appName('/Applications/Firefox.app/Contents/MacOS/firefox')).toBe('firefox')
+    expect(appName('/Applications/Whale.app/Contents/MacOS/Whale')).toBe('whale')
+    expect(appName('/Applications/Arc.app/Contents/MacOS/Arc')).toBe('arc')
+    expect(appName('/System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app/Contents/MacOS/Safari')).toBe('safari')
+    // 실행 파일 이름이 "Electron" 인 앱도 앱 이름으로 구별된다
+    expect(appName('/Applications/Visual Studio Code.app/Contents/MacOS/Electron')).toBe('visual studio code')
+    expect(appName('/repo/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron')).toBe('electron')
+    // 시험판은 정식판과 같은 프로그램으로 친다
+    expect(appName('/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary')).toBe('chrome')
+    expect(appName('/Applications/Firefox Developer Edition.app/Contents/MacOS/firefox')).toBe('firefox')
+    expect(appName('/Applications/Safari Technology Preview.app/Contents/MacOS/Safari Technology Preview')).toBe('safari')
+  })
+
+  it('설정에 Mac 의 앱 이름을 적어도 같은 이름으로 맞춰진다', () => {
+    expect(appName('Google Chrome')).toBe('chrome')
+    expect(appName('Microsoft Edge.app')).toBe('msedge')
+    expect(appName('Visual Studio Code')).toBe('visual studio code')
+    // 한글 이름은 자모가 풀려 있어도(NFD) 같은 이름이다
+    expect(appName('/Applications/카카오톡.app/Contents/MacOS/KakaoTalk'.normalize('NFD'))).toBe('카카오톡')
+  })
+
+  it('기본값에 Safari 가 들어 있다', () => {
+    expect(DEFAULT_PERCH_APPS).toContain('safari')
   })
 })
 
@@ -215,5 +245,34 @@ describe('저장해 둔 자리로 돌아가기', () => {
     expect(ledgeAt({ x: 900, y: 340 }, ledges, POTATO)).toBeNull()
     expect(ledgeAt({ x: 300, y: 300 }, ledges, POTATO)).toBeNull()
     expect(ledgeAt({ x: 900, y: 1040 }, ledges, POTATO)).toBeNull()
+  })
+})
+
+describe('창이 모양을 바꾸며 움직이는가 — macOS 의 최소화 · 확대 애니메이션 가려내기', () => {
+  const base: Rect = { x: 400, y: 300, width: 900, height: 500 }
+
+  it('창을 옮기는 것은 아니다 (크기가 그대로다)', () => {
+    expect(isMorphing(base, { ...base, x: 430, y: 280 })).toBe(false)
+    expect(isMorphing(base, base)).toBe(false)
+  })
+
+  it('모서리 · 테두리를 끌어 크기를 바꾸는 것도 아니다 (맞은편 변이 제자리다)', () => {
+    // 오른쪽 아래 모서리
+    expect(isMorphing(base, { ...base, width: 950, height: 540 })).toBe(false)
+    // 왼쪽 위 모서리: 오른쪽 · 아래쪽 변은 그대로
+    expect(isMorphing(base, { x: 380, y: 270, width: 920, height: 530 })).toBe(false)
+    // 위쪽 테두리만
+    expect(isMorphing(base, { ...base, y: 320, height: 480 })).toBe(false)
+    // 왼쪽 테두리만
+    expect(isMorphing(base, { ...base, x: 350, width: 950 })).toBe(false)
+  })
+
+  it('크기가 바뀌면서 마주 보는 두 변이 함께 움직이면 애니메이션이다', () => {
+    // 이 Mac 에서 최소화할 때 실제로 읽힌 자리들 (처음 두 걸음과 중간)
+    expect(isMorphing({ x: -5900, y: 330, width: 900, height: 500 }, { x: -5870, y: 330, width: 901, height: 500 })).toBe(true)
+    expect(isMorphing({ x: -5629, y: 330, width: 901, height: 500 }, { x: -5159, y: 331, width: 901, height: 499 })).toBe(true)
+    expect(isMorphing({ x: 1803, y: 767, width: 901, height: 31 }, { x: 2402, y: 782, width: 559, height: 14 })).toBe(true)
+    // 확대(화면을 채움): 네 변이 모두 움직인다
+    expect(isMorphing(base, { x: 0, y: 30, width: 1920, height: 1050 })).toBe(true)
   })
 })

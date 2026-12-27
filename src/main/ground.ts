@@ -9,26 +9,52 @@ import path from 'node:path'
 import { clampAnchor, POTATO_HEADROOM, POTATO_SIDE_MARGIN, type Point, type PotatoSize, type Rect } from '@shared/layout'
 
 /** 감자가 올라앉을 수 있는 창의 프로그램 — 웹 브라우저들 (ui.perchApps 의 기본값) */
-export const DEFAULT_PERCH_APPS = ['chrome', 'msedge', 'whale', 'firefox', 'brave', 'opera', 'vivaldi', 'arc']
+export const DEFAULT_PERCH_APPS = ['chrome', 'msedge', 'whale', 'firefox', 'brave', 'opera', 'vivaldi', 'arc', 'safari']
 
-/** 실행 파일 경로나 이름 → 견주기 좋은 프로그램 이름 ("C:\\…\\Chrome.exe" → "chrome") */
+/**
+ * macOS 의 앱 이름 → 설정에 적는 이름. 같은 브라우저는 어느 OS 에서나 한 이름(Windows 의 실행 파일 이름)으로 부른다.
+ * 그래야 여러 컴퓨터가 함께 쓰는 config.yaml 의 perchApps 한 줄이 Windows 와 Mac 에서 똑같이 통한다.
+ */
+const MAC_APP_ALIASES: Readonly<Record<string, string>> = {
+  'google chrome': 'chrome',
+  'google chrome for testing': 'chrome',
+  chromium: 'chrome',
+  'microsoft edge': 'msedge',
+  'brave browser': 'brave',
+  'naver whale': 'whale'
+}
+/** 시험판 이름의 꼬리 ("Google Chrome Beta" · "Firefox Nightly"). Windows 에서는 시험판도 실행 파일 이름이 같다 */
+const MAC_CHANNEL = / (beta|dev|canary|nightly|developer edition|technology preview)$/
+/** macOS 의 실행 파일 경로에서 앱(번들) 이름: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" → "Google Chrome" */
+const MAC_BUNDLE = /([^/]+)\.app\/Contents\/MacOS\/[^/]+$/
+
+/**
+ * 실행 파일 경로나 이름 → 견주기 좋은 프로그램 이름.
+ *  - Windows: 실행 파일 이름에서 `.exe` 를 뗀다 ("C:\\…\\Chrome.exe" → "chrome").
+ *  - macOS: 실행 파일이 아니라 앱 이름으로 부른다 (VS Code 처럼 실행 파일 이름이 "Electron" 인 앱이 많다).
+ *    브라우저는 Windows 와 같은 이름으로 바꾼다 ("…/Google Chrome.app/Contents/MacOS/Google Chrome" → "chrome").
+ */
 export function appName(file: string): string {
-  return path.win32
-    .basename(file.trim())
+  const trimmed = file.trim()
+  const bundle = MAC_BUNDLE.exec(trimmed)
+  const name = (bundle ? bundle[1] : path.win32.basename(trimmed))
+    .normalize('NFC')
     .toLowerCase()
-    .replace(/\.exe$/, '')
+    .replace(/\.(exe|app)$/, '')
+    .replace(MAC_CHANNEL, '')
+  return MAC_APP_ALIASES[name] ?? name
 }
 
 /** 화면에 보이는 다른 프로그램의 창 하나 */
 export interface DesktopWindow {
   /** 창을 가리키는 값. 앱이 켜져 있는 동안에만 뜻이 있다 */
   id: string
-  /** 어느 프로그램의 창인가 — 실행 파일 이름에서 확장자를 뗀 소문자 ("chrome") */
+  /** 어느 프로그램의 창인가 — appName 으로 다듬은 이름 ("chrome") */
   app: string
   bounds: Rect
-  /** 제목 줄이나 크기 조절 테두리가 있는 창인가 (메뉴 · 툴팁 · 위젯이 아니다) */
+  /** 제목 줄이나 크기 조절 테두리가 있는 창인가 (메뉴 · 툴팁 · 위젯이 아니다). macOS 에서는 보통 층의 창이면 참이다 */
   framed: boolean
-  /** 다른 창에 딸린 창인가 (대화 상자 등) */
+  /** 다른 창에 딸린 창인가 (대화 상자 등). macOS 에서는 알 수 없어 언제나 거짓이다 */
   owned: boolean
 }
 
@@ -137,6 +163,19 @@ export function findLedges(
     if (covers(window, workAreas)) inFront.push(window.bounds)
   }
   return ledges
+}
+
+/**
+ * 창이 모양을 바꾸며 움직였는가 — 사람이 끌어서는 나올 수 없는 변화다.
+ * 창을 옮기면 크기가 그대로이고, 모서리 · 테두리를 끌어 크기를 바꾸면 맞은편 변은 제자리에 있다.
+ * 크기가 바뀌면서 마주 보는 두 변이 함께 움직였다면 OS 가 창을 줄이거나 키우며 옮기는 중이다
+ * (macOS 의 최소화 · 되돌리기 · 확대 · 전체 화면 애니메이션).
+ */
+export function isMorphing(before: Rect, after: Rect): boolean {
+  if (before.width === after.width && before.height === after.height) return false
+  const sideways = before.x !== after.x && before.x + before.width !== after.x + after.width
+  const upDown = before.y !== after.y && before.y + before.height !== after.y + after.height
+  return sideways || upDown
 }
 
 /** 가려진 곳을 따지지 않은, 창 하나의 턱. 올라앉은 창이 움직일 때 빠르게 따라가는 데 쓴다 */

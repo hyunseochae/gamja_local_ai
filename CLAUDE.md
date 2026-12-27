@@ -15,7 +15,7 @@
   * 타입 체크: `npm run typecheck`
   * 빌드 후 실행: `npm run build` → `npm start`
 * **실행 전 준비:** [Ollama](https://ollama.com) 설치 후 `ollama pull qwen2.5:7b` (모델은 `config.yaml` 의 `llm.model`. VRAM 에 전부 올라가는 크기를 쓴다 — 8GB 는 `qwen2.5:7b`, 12GB 이상은 `qwen2.5:14b`).
-* **컴퓨터마다 다른 설정:** `config.yaml` 은 저장소에 올라가 여러 컴퓨터가 함께 쓴다. 그 컴퓨터만의 값(모델 등)은 옆의 `config.local.yaml`(gitignore)에 적는다 — 같은 키를 덮어쓴다. Windows PC(VRAM 8GB)는 `gemma4:e4b-it-qat` + `think: false`, Mac 은 `qwen2.5:7b` 를 쓴다. 프롬프트·떠밀기 규칙을 고치면 두 모델 모두로 잰다.
+* **컴퓨터마다 다른 설정:** `config.yaml` 은 저장소에 올라가 여러 컴퓨터가 함께 쓴다. 그 컴퓨터만의 값(모델 등)은 옆의 `config.local.yaml`(gitignore)에 적는다 — 같은 키를 덮어쓴다. Windows PC(VRAM 8GB)와 Mac(M2, 메모리 16GB) 모두 `gemma4:e4b-it-qat` + `think: false` 를 쓴다 (Mac 은 2026-12-26 부터이고, Mac 에서는 `qwen2.5:7b` 를 지웠다). 프롬프트·떠밀기 규칙을 고치면 두 모델 모두로 잰다 — 저장소 기본값인 `qwen2.5:7b` 로 재는 것은 그 모델이 있는 컴퓨터에서 한다.
 
 ## 3. 아키텍처 및 코딩 원칙 (MUST FOLLOW)
 1. **Electron 보안 원칙:**
@@ -34,7 +34,9 @@
    * 외부 클라우드 API 키나 원격 텔레메트리를 코드에 추가하지 않는다. LLM 은 이 PC 의 Ollama 만 쓴다.
    * 인터넷으로 나가는 길은 세 도구(`get_weather` · `web_search` · `send_email`)뿐이다. HTTP 요청은 `src/main/internet.ts` 의 `createHttp` 로만 보내고, 접속할 곳은 그 파일의 `INTERNET_HOSTS` 에 적힌 곳뿐이다(메일은 사용자가 연결한 서버 — `src/main/mail.ts`). 접속할 곳을 늘리면 SPEC.md 와 README 의 표도 함께 고친다.
    * 주소(URL)를 받아 임의의 웹 페이지를 여는 도구는 사용자와 상의 없이 만들지 않는다. 모델이 읽은 파일 내용을 주소에 실어 밖으로 내보내는 길이 된다.
+   * 답 속의 링크는 사용자가 눌렀을 때만, Main 의 `src/main/links.ts` 를 거쳐 기본 브라우저로 연다(Renderer 는 직접 이동하거나 창을 열지 않는다). `http`·`https` 만 열고, 검색 결과에 있던 주소·사용자가 적은 주소가 아니면 주소 전체를 보여 주고 확인을 받는다. 이 확인을 없애거나 모델이 링크를 스스로 열게 만들지 않는다.
    * `send_email` 은 설정과 무관하게 언제나 승인을 거치고, 승인 카드에는 본문 전체를 자르지 않고 보여 준다. 가드가 돌려준 인자(보내는 곳 · 받는 사람 · 제목 · 본문) 말고는 아무것도 보내지 않는다.
+   * 승인 카드에서 사용자가 고친 제목 · 본문과 고른 보내는 계정은 그대로 쓰지 않는다. 가드가 처음과 같은 규칙으로 다시 판정하고(`guard.ts` 의 `reviseEmail`), 통과한 인자만 티켓에 담는다. 받는 사람은 카드에서 바꿀 수 없게 둔다. 메일 계정이 둘 이상이면 보내는 계정을 모델이나 코드가 대신 고르지 않는다 — 사용자가 카드에서 고르기 전에는 티켓을 내지 않는다.
    * 메일 비밀번호는 `config.yaml` · 모델 · 감사 로그 · Renderer 어디에도 두지 않는다. 전용 입력 칸 → Main → `safeStorage` 로 암호화한 파일(사용자 데이터 폴더)로만 흐른다.
 5. **에셋 폴백(Fallback):**
    * `assets/potato/{season}.png` 파일이 아직 없을 경우에도 앱이 크래시되지 않고 개발/테스트할 수 있도록 기본 SVG/플레이스홀더 폴백을 제공한다.
@@ -64,9 +66,13 @@
 * 테스트는 실제 인터넷·메일 서버에 접속하지 않는다. HTTP(`Http`)와 메일 전송(`MailTransportFactory`)을 가짜로 바꿔 끼운다 (`tests/internet.test.ts`, `tests/mail.test.ts`).
 * 프롬프트·도구 설명·떠밀기 규칙을 고치면 실제 모델로 다시 잰다. 7B 모델은 문장 하나에 행동이 달라진다 — 검색 규칙을 "~일 때만 써" 로 바꾸자 수능 날짜를 검색하지 않고 지어냈다. 인터넷 도구에서 실제로 겪은 일과 그래서 넣은 규칙은 SPEC §7 "인터넷 도구"에 있다.
 * 클릭 통과는 DOM `mouseleave` 를 믿지 않는다. Windows 에서 통과→수신 전환 직후 가짜 `mouseleave` 가 끼어들어 감자 클릭이 뒤쪽 창으로 새기 때문에, 커서 위치는 Main 이 OS 에서 직접 읽어 Renderer 에 알려 준다 (`src/main/ipc.ts`, `useClickThrough.ts`). 이 부분을 고치면 실제 마우스로 감자를 눌러 확인한다.
-* 감자는 화면 바닥과 브라우저 창의 위쪽 테두리에만 선다 (`src/main/ground.ts` · `placement.ts`, SPEC §7 "감자가 설 수 있는 곳"). 다른 프로그램의 창은 `src/main/desktopWindows.ts` 로만 읽고, 읽는 것은 자리 · 실행 파일 이름 · 창 스타일뿐이다. 창 제목 · 내용을 읽거나, 읽은 것을 로그 · 모델 · 네트워크로 내보내지 않는다. 이 부분을 고치면 화면 밖에 테스트 감자와 창을 띄워 놓기 · 따라가기 · 가려짐을 다시 확인한다.
+* 감자는 화면 바닥과 브라우저 창의 위쪽 테두리에만 선다 (`src/main/ground.ts` · `placement.ts`, SPEC §7 "감자가 설 수 있는 곳"). 다른 프로그램의 창은 `src/main/desktopWindows.ts` 로만 읽고, 읽는 것은 자리 · 실행 파일 이름 · 창의 종류(Windows 는 창 스타일, macOS 는 창의 층 · 투명도)뿐이다. 창 제목 · 내용을 읽거나, 읽은 것을 로그 · 모델 · 네트워크로 내보내지 않는다. 이 부분을 고치면 화면 밖에 테스트 감자와 창을 띄워 놓기 · 따라가기 · 가려짐을 다시 확인한다.
 * **macOS 에서 지킬 것** (Windows 와 다르게 동작하는 부분. 고치면 Mac 에서 다시 확인한다)
-  * 다른 창의 자리를 읽는 것은 아직 Windows 뿐이다 (`createDesktopWindows` 가 Mac 에서는 null). Mac 에서는 감자가 바닥에만 선다. Mac 판을 붙일 때는 Mac 에서 만들고 확인한다 — 돌려 보지 못한 네이티브 호출은 앱을 통째로 죽일 수 있다.
+  * 다른 창의 자리는 CoreGraphics 의 창 목록(`CGWindowListCopyWindowInfo` · `CGWindowListCreateDescriptionFromArray`)을 koffi 로 불러 읽는다 (`desktopWindows.ts` 의 `createDarwin`). 창 제목(`kCGWindowName`)은 묻지 않는다 — 그래서 화면 기록 권한이 필요 없다. 접근성(AX) API 나 비공개 API 로 바꾸지 않는다. 이 호출을 고치면 Mac 에서 돌려 확인한다 — 돌려 보지 못한 네이티브 호출은 앱을 통째로 죽일 수 있다.
+  * 창 하나를 물을 때는 창 번호로 묻는다(`CGWindowListCreateDescriptionFromArray`). 화면에 보이는 창만 주는 목록으로 물으면 최소화한 창이 닫힌 것으로 보여, 되돌렸을 때 감자가 다시 올라가지 못한다.
+  * macOS 는 최소화 · 확대하는 창이 줄어들며 Dock 까지 날아가는 모습을 그대로 창의 자리로 알려 준다. 감자는 그 길을 따라가지 않고 제자리에서 기다린다 (`ground.ts` 의 `isMorphing`, `placement.ts` 의 `morphing`). 이 처리는 `desktop.animates` 가 참일 때(macOS)만 하고, Windows 의 동작은 바꾸지 않는다.
+  * 감자 창에는 `enableLargerThanScreen` 을 준다 (`src/main/index.ts`). 없으면 macOS 가 창의 위쪽 끝을 메뉴 막대 아래로 끌어내려, 감자를 화면 위쪽(브라우저 창 높이)까지 끌어 올릴 수 없다.
+  * 화면 밖 테스트: macOS 는 화면 밖에 둔 창을 화면 안으로 끌어온다. 테스트용 창은 테두리 없이 `enableLargerThanScreen: true` 로 만들어야 화면 밖(x = -6000)에 그대로 있다 (SPEC §7 "확인한 방법과 범위").
   * 창은 `type: 'panel'` + `acceptFirstMouse` 로 만든다 (`src/main/index.ts`). 패널이어야 감자를 눌러도 쓰던 앱이 비활성화되지 않고, 채팅을 닫을 때의 `blur()` 가 키보드를 그 앱으로 돌려준다. 일반 창으로 바꾸면 첫 클릭이 창을 깨우는 데 쓰이고 포커스가 돌아가지 않는다.
   * 앱 메뉴를 없애지 않는다 (`Menu.setApplicationMenu(null)` 금지). macOS 의 ⌘C·⌘V 는 편집 메뉴 항목을 통해서만 동작한다.
   * 한글 파일 이름은 자모가 풀린 형태(NFD)로 저장될 수 있다. 경로 비교(`guard.ts` 의 `isInside`)와 이름 찾기는 NFC 로 맞춰서 하고, 모델·화면에 보여 주는 도구 결과도 NFC 로 바꾼다 (`ToolRegistry.execute`). 파일을 실제로 여는 경로는 디스크의 형태 그대로 둔다.

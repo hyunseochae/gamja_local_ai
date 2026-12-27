@@ -6,6 +6,8 @@
  *  - 끌어다 놓으면 아래로 떨어져 처음 닿는 땅에 박힌다.
  *  - 창 위에 올라앉은 감자는 그 창이 움직이면 따라간다. 창이 가려지거나 최소화 · 최대화되면 바닥으로 내려와 기다리고,
  *    다시 드러나면 올라간다. 창이 닫히면 바닥에 남는다.
+ *  - macOS 는 창이 최소화 · 확대될 때 줄어들며 날아가는 모습까지 창의 자리로 알려 준다(desktop.animates).
+ *    그 길은 따라가지 않고 제자리에서 기다렸다가, 창이 사라지거나 멈춘 뒤에 자리를 다시 정한다.
  */
 import { screen, type BrowserWindow } from 'electron'
 import {
@@ -24,7 +26,7 @@ import {
 } from '@shared/layout'
 import type { OverlayState } from '@shared/types'
 import type { DesktopWindows } from './desktopWindows'
-import { findLedges, floorAnchor, land, ledgeAt, ledgesOfWindow, perchAnchor, type Ledge, type Perch } from './ground'
+import { findLedges, floorAnchor, isMorphing, land, ledgeAt, ledgesOfWindow, perchAnchor, type Ledge, type Perch } from './ground'
 
 /** 끌고 있는 동안 커서를 따라가는 주기(ms) */
 const DRAG_FOLLOW_MS = 8
@@ -84,7 +86,11 @@ export class WindowPlacement {
   private adopted = false
   private perchBounds: Rect | null = null
   private perchMovedAt = 0
+  /** 올라앉은 창이 모양을 바꾸며 날아가는 중인가 (macOS 의 최소화 · 확대 애니메이션). 그동안은 따라가지 않는다 */
+  private morphing = false
   private clearChecks = 0
+  /** 바닥에서 기다리는 동안 마지막으로 본 그 창의 자리 (macOS: 창이 멈춘 뒤에 올라가려고 견준다) */
+  private waitBounds: Rect | null = null
   private follow: NodeJS.Timeout | null = null
   private watch: NodeJS.Timeout | null = null
 
@@ -142,7 +148,9 @@ export class WindowPlacement {
     this.anchor = result.anchor
     this.bounds = result.bounds
     this.perchMovedAt = 0
+    this.morphing = false
     this.clearChecks = 0
+    this.waitBounds = null
     window.setBounds(result.bounds)
     this.syncWatchers()
     this.options.onChange(this.state)
@@ -303,7 +311,15 @@ export class WindowPlacement {
       return
     }
     if (!sameRect(bounds, this.perchBounds)) {
+      const before = this.perchBounds
       this.perchBounds = bounds
+      if (desktop.animates && (this.morphing || (before !== null && isMorphing(before, bounds)))) {
+        // macOS: 최소화 · 확대하는 창은 줄어들며 Dock 까지 날아가는 모습이 그대로 자리로 읽힌다.
+        // 따라가면 감자가 화면을 가로질러 끌려가므로, 제자리에 서서 창이 사라지거나 멈추기를 기다린다.
+        this.morphing = true
+        this.perchMovedAt = Date.now()
+        return
+      }
       const potato = potatoSize(this.scale)
       const spot = perchAnchor(this.perch, ledgesOfWindow(this.perch.window, bounds, this.workAreas(), potato), potato)
       if (!spot) {
@@ -318,6 +334,13 @@ export class WindowPlacement {
       window.setBounds(this.bounds)
     } else if (this.perchMovedAt !== 0 && Date.now() - this.perchMovedAt >= PERCH_SETTLE_MS) {
       this.perchMovedAt = 0
+      if (this.morphing) {
+        // 창이 새 모양으로 멈췄다(확대 · 전체 화면 등): 턱이 남아 있으면 그 자리에 옮겨 심고, 없으면 바닥으로 내려간다.
+        this.morphing = false
+        if (this.perchSpot(potatoSize(this.scale))) this.replant()
+        else this.stepDown()
+        return
+      }
       this.settle()
     }
   }
@@ -357,10 +380,19 @@ export class WindowPlacement {
         this.replant()
       }
     } else if (spot) {
+      if (desktop.animates) {
+        // macOS: 되돌린 창은 Dock 에서 날아오는 동안에도 턱이 읽힌다. 창이 멈춘 뒤부터 센다 (날아오는 창 위로 올라가지 않게).
+        const bounds = desktop.boundsOf(this.perch.window)
+        if (!sameRect(bounds, this.waitBounds)) {
+          this.waitBounds = bounds
+          this.clearChecks = 0
+        }
+      }
       this.clearChecks += 1
       if (this.clearChecks >= CLIMB_AFTER_CHECKS) this.replant()
     } else {
       this.clearChecks = 0
+      this.waitBounds = null
     }
   }
 
@@ -368,6 +400,7 @@ export class WindowPlacement {
   private stepDown(): void {
     const potato = potatoSize(this.scale)
     this.perched = false
+    this.morphing = false
     this.position = floorAnchor(this.anchor.x, this.areaAt(this.anchor), potato)
     this.syncWatchers()
     this.replant()

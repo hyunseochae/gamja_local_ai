@@ -2,6 +2,7 @@
  * 메일 보내기 (send_email) — 사용자가 연결한 메일 계정의 보내는 서버(SMTP)로 글로 된 메일을 보낸다.
  *
  *  - 계정은 config.yaml 이 아니라 사용자 데이터 폴더의 mail-account.json 에 둔다. (config.yaml 은 저장소에 올라가는 파일이다)
+ *    여러 개를 연결할 수 있고, 둘 이상이면 보낼 때마다 승인 카드에서 어느 계정으로 보낼지 고른다.
  *  - 비밀번호는 운영체제의 보관소로 암호화해서만 디스크에 쓴다(Electron safeStorage: Windows DPAPI · macOS 키체인).
  *    암호화할 수 없는 환경이면 디스크에 쓰지 않고 감자를 끌 때까지만 기억한다.
  *  - 비밀번호는 모델에게도, 감사 로그에도, Renderer 에도 가지 않는다. 채팅이 아니라 전용 입력 칸으로만 받는다.
@@ -12,7 +13,7 @@
  */
 import fs from 'node:fs'
 import path from 'node:path'
-import { isEmailAddress, isLoopbackHost, isMailHost, NO_MAIL_ACCOUNT, type MailAccountView, type MailConnectRequest, type MailConnectResult } from '@shared/mail'
+import { isEmailAddress, isLoopbackHost, isMailHost, MAIL_MAX_ACCOUNTS, type MailAccountView, type MailConnectRequest, type MailConnectResult } from '@shared/mail'
 import type { ToolResult } from './mcpManager'
 
 export interface MailAccount {
@@ -112,10 +113,20 @@ interface StoredAccount {
   secret: string
 }
 
-/** 연결된 메일 계정 하나를 보관한다 */
+interface Held {
+  account: MailAccount
+  /** 비밀번호를 디스크에 저장했는가 */
+  persisted: boolean
+}
+
+const sameAddress = (a: string, b: string): boolean => a.toLowerCase() === b.toLowerCase()
+
+/**
+ * 연결된 메일 계정들을 보관한다 (MAIL_MAX_ACCOUNTS 개까지).
+ * 어느 계정으로 보낼지는 여기서 정하지 않는다: 계정이 둘 이상이면 가드가 승인 카드에서 사용자에게 고르게 한다.
+ */
 export class MailAccountStore {
-  private account: MailAccount | null = null
-  private persisted = false
+  private held: Held[] = []
   private loaded = false
 
   constructor(
@@ -124,47 +135,66 @@ export class MailAccountStore {
     private readonly createTransport: MailTransportFactory
   ) {}
 
-  /** 연결된 계정. 없으면 null */
-  current(): MailAccount | null {
+  private items(): Held[] {
     if (!this.loaded) {
       this.loaded = true
-      this.account = this.read()
-      this.persisted = this.account !== null
+      this.held = this.read()
     }
-    return this.account
+    return this.held
   }
 
-  /** 보내는 주소. 연결되지 않았으면 null (가드가 묻는다) */
-  sender(): string | null {
-    return this.current()?.address ?? null
+  /** 연결된 계정들의 보내는 주소 (연결한 순서). 하나도 없으면 빈 목록 */
+  senders(): string[] {
+    return this.items().map((item) => item.account.address)
   }
 
-  view(): MailAccountView {
-    const account = this.current()
-    return account ? { connected: true, address: account.address, host: account.host, port: account.port, persisted: this.persisted } : NO_MAIL_ACCOUNT
+  view(): MailAccountView[] {
+    return this.items().map(({ account, persisted }) => ({ address: account.address, host: account.host, port: account.port, persisted }))
   }
 
-  private read(): MailAccount | null {
+  private read(): Held[] {
+    let parsed: unknown
     try {
-      const stored = JSON.parse(fs.readFileSync(this.filePath, 'utf8')) as Partial<StoredAccount>
-      if (!this.codec.available() || typeof stored.secret !== 'string') return null
-      const candidate = validate({
-        host: stored.host,
-        port: stored.port,
-        address: stored.address,
-        password: this.codec.decrypt(Buffer.from(stored.secret, 'base64'))
-      })
-      return typeof candidate === 'string' ? null : candidate
+      parsed = JSON.parse(fs.readFileSync(this.filePath, 'utf8'))
     } catch {
-      // 파일이 없거나, 다른 PC·다른 사용자가 암호화한 것이라 풀 수 없다 → 연결되지 않은 것으로 본다
-      return null
+      return [] // 파일이 없다 → 연결된 계정이 없다
     }
+    try {
+      if (!this.codec.available()) return []
+    } catch {
+      return []
+    }
+    // 예전 파일은 계정 하나를 그대로 담고 있다
+    const list = parsed !== null && typeof parsed === 'object' && Array.isArray((parsed as { accounts?: unknown }).accounts) ? (parsed as { accounts: unknown[] }).accounts : [parsed]
+    const held: Held[] = []
+    for (const entry of list) {
+      if (held.length >= MAIL_MAX_ACCOUNTS) break
+      try {
+        const stored = (entry ?? {}) as Partial<StoredAccount>
+        if (typeof stored.secret !== 'string') continue
+        const candidate = validate({
+          host: stored.host,
+          port: stored.port,
+          address: stored.address,
+          password: this.codec.decrypt(Buffer.from(stored.secret, 'base64'))
+        })
+        if (typeof candidate === 'string' || held.some((item) => sameAddress(item.account.address, candidate.address))) continue
+        held.push({ account: candidate, persisted: true })
+      } catch {
+        // 다른 PC·다른 사용자가 암호화한 것이라 풀 수 없다 → 이 계정은 연결되지 않은 것으로 본다
+      }
+    }
+    return held
   }
 
-  /** 입력한 계정으로 실제로 로그인해 보고, 되면 저장한다 */
+  /** 입력한 계정으로 실제로 로그인해 보고, 되면 저장한다. 이미 연결한 주소면 그 계정을 바꾼다 */
   async connect(request: unknown): Promise<MailConnectResult> {
     const account = validate(request)
     if (typeof account === 'string') return { ok: false, error: account }
+    const known = this.items().some((item) => sameAddress(item.account.address, account.address))
+    if (!known && this.items().length >= MAIL_MAX_ACCOUNTS) {
+      return { ok: false, error: `메일 계정은 ${MAIL_MAX_ACCOUNTS}개까지 연결할 수 있어요. 쓰지 않는 계정의 연결을 먼저 끊어 주세요.` }
+    }
 
     const transport = this.createTransport(smtpOptions(account))
     try {
@@ -175,50 +205,58 @@ export class MailAccountStore {
       transport.close()
     }
 
-    this.loaded = true
-    this.account = account
-    this.persisted = this.write(account)
-    return { ok: true, account: this.view() }
+    const entry: Held = { account, persisted: false }
+    const index = this.items().findIndex((item) => sameAddress(item.account.address, account.address))
+    if (index === -1) this.held.push(entry)
+    else this.held[index] = entry
+    this.persist()
+    return { ok: true, account: { address: account.address, host: account.host, port: account.port, persisted: entry.persisted }, accounts: this.view() }
   }
 
-  private write(account: MailAccount): boolean {
-    if (!this.codec.available()) return false
+  /** 지금 가진 계정들을 파일에 쓴다. 쓰고 나면 모두 저장된 것이다 */
+  private persist(): boolean {
     try {
-      const stored: StoredAccount = {
+      if (!this.codec.available()) return false
+      const accounts: StoredAccount[] = this.held.map(({ account }) => ({
         host: account.host,
         port: account.port,
         address: account.address,
         secret: this.codec.encrypt(account.password).toString('base64')
-      }
+      }))
       fs.mkdirSync(path.dirname(this.filePath), { recursive: true })
-      fs.writeFileSync(this.filePath, JSON.stringify(stored, null, 2), { encoding: 'utf8', mode: 0o600 })
+      fs.writeFileSync(this.filePath, JSON.stringify({ accounts }, null, 2), { encoding: 'utf8', mode: 0o600 })
+      for (const item of this.held) item.persisted = true
       return true
     } catch {
       return false
     }
   }
 
-  /** 연결을 끊고 저장해 둔 계정을 지운다 */
-  disconnect(): MailAccountView {
-    this.loaded = true
-    this.account = null
-    this.persisted = false
-    try {
-      fs.rmSync(this.filePath, { force: true })
-    } catch {
-      // 지우지 못해도 이번 실행에서는 쓰지 않는다
+  /** 계정 하나의 연결을 끊고 저장해 둔 비밀번호를 지운다. 남은 계정들을 돌려준다 */
+  disconnect(address: unknown): MailAccountView[] {
+    const index = typeof address === 'string' ? this.items().findIndex((item) => sameAddress(item.account.address, address.trim())) : -1
+    if (index === -1) return this.view()
+    this.held.splice(index, 1)
+    if (this.held.length === 0 || !this.persist()) {
+      // 남길 계정이 없거나 다시 쓰지 못했다: 끊은 계정의 비밀번호가 디스크에 남지 않도록 파일째 지운다
+      try {
+        fs.rmSync(this.filePath, { force: true })
+      } catch {
+        // 지우지 못해도 이번 실행에서는 쓰지 않는다
+      }
+      for (const item of this.held) item.persisted = false
     }
     return this.view()
   }
 
   /**
-   * 승인된 메일 한 통을 보낸다. from 은 승인 카드에 보였던 보내는 주소다:
-   * 승인한 뒤에 계정이 바뀌었다면 보내지 않는다(승인한 내용과 달라지므로).
+   * 승인된 메일 한 통을 보낸다. from 은 승인 카드에 보였던(또는 거기서 고른) 보내는 주소다:
+   * 승인한 뒤에 그 계정의 연결이 끊겼다면 보내지 않는다(승인한 내용과 달라지므로).
    */
   async send(message: MailMessage, signal: AbortSignal): Promise<ToolResult> {
-    const account = this.current()
-    if (!account) return { text: '메일 계정이 연결되어 있지 않습니다.', isError: true }
-    if (account.address !== message.from) return { text: '승인한 뒤에 메일 계정이 바뀌어서 보내지 않았습니다. 다시 요청해 주세요.', isError: true }
+    if (this.items().length === 0) return { text: '메일 계정이 연결되어 있지 않습니다.', isError: true }
+    const account = this.items().find((item) => item.account.address === message.from)?.account
+    if (!account) return { text: '승인한 뒤에 메일 계정이 바뀌어서 보내지 않았습니다. 다시 요청해 주세요.', isError: true }
     if (signal.aborted) return { text: '사용자가 중단했습니다.', isError: true }
 
     const transport = this.createTransport(smtpOptions(account))

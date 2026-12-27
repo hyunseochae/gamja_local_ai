@@ -9,7 +9,7 @@ import {
   type OverlayLayout,
   type PotatoSize
 } from '@shared/layout'
-import { NO_MAIL_ACCOUNT, type MailAccountView } from '@shared/mail'
+import type { MailAccountView } from '@shared/mail'
 import type { Bootstrap, Health, OverlayState, SeasonOverride } from '@shared/types'
 import { callName } from '@shared/userName'
 import { ChatPopup, chatPanelInsets } from './components/ChatPopup'
@@ -74,8 +74,8 @@ export default function App(): React.JSX.Element {
   calledAsRef.current = calledAs
   const nameAsk = bootstrap === null ? null : userName === '' ? 'first' : renaming ? 'rename' : null
 
-  // 감자가 메일을 보낼 때 쓰는 계정. 메뉴의 "메일 계정 연결"을 고르면 채팅창에 입력 칸이 뜬다.
-  const [mail, setMail] = useState<MailAccountView>(NO_MAIL_ACCOUNT)
+  // 감자가 메일을 보낼 때 쓰는 계정들. 메뉴의 "메일 계정 연결"을 고르면 채팅창에 입력 칸이 뜬다.
+  const [mail, setMail] = useState<MailAccountView[]>([])
   const [mailSetup, setMailSetup] = useState(false)
 
   const [open, setOpen] = useState(false)
@@ -289,9 +289,9 @@ export default function App(): React.JSX.Element {
             onCancelRename={() => setRenaming(false)}
             mailSetup={mailSetup}
             mail={mail}
-            onMailDone={(account) => {
-              setMail(account)
-              setMailSetup(false)
+            onMailDone={(accounts, keepOpen) => {
+              setMail(accounts)
+              if (!keepOpen) setMailSetup(false)
             }}
             onMailCancel={() => setMailSetup(false)}
             health={health}
@@ -353,7 +353,7 @@ export default function App(): React.JSX.Element {
               setRenaming(true)
               setOpen(true)
             }}
-            mailAddress={bootstrap?.internet.email ? mail.address : null}
+            mailAccounts={bootstrap?.internet.email ? mail.map((account) => account.address) : null}
             onMailSetup={() => {
               setMailSetup(true)
               setOpen(true)

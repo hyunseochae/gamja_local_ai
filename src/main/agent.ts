@@ -31,6 +31,15 @@ export interface AgentOptions {
   /** 대화 기록에 허용할 대략적인 글자 수. 넘치면 오래된 대화부터 버린다. */
   historyCharBudget: number
   home: string
+  /** 연결된 메일 계정들의 주소. 하나도 없으면 빈 목록. (주지 않으면 연결 여부를 모르는 것으로 본다) */
+  mailAccounts?: () => readonly string[]
+  /** 감자가 사용자를 부르는 이름 ("대장님"). 메일 글에 그 호칭이 들어가는 것을 가려내는 데 쓴다 */
+  callName?: () => string
+  /**
+   * 사용자가 폴더를 말하지 않은 파일 찾기를 시작할 폴더 (어디든 읽을 수 있을 때의 홈 폴더).
+   * 주지 않으면 "어느 폴더에서 찾을까요?" 하고 되묻는 답을 그대로 둔다.
+   */
+  searchRoot?: string
 }
 
 /** 모델에게 돌려주는 도구 결과의 최대 길이 */
@@ -55,6 +64,9 @@ function normalizeCall(call: LlmToolCall): ToolCall {
   return { name: String(call.name ?? ''), args: args as Record<string, unknown> }
 }
 
+/** 사용자에게 기다리라고 하며 끝난 말 ("잠시만 기다려 주세요." · "조금만 기다려 주시겠어요? 😊") */
+const TELLS_TO_WAIT = /(잠시|잠깐|조금)만?\s?(더\s?)?기다려\s?(주세요|주십시오|주시겠어요|주실래요)[^가-힣A-Za-z0-9]*$/
+
 /** 한 번의 실행에서 "말만 하고 멈춘" 모델을 다시 움직이게 하는 횟수의 상한 */
 const MAX_NUDGES = 2
 const NUDGE_MESSAGE =
@@ -69,6 +81,10 @@ export function endsWithUnfulfilledIntent(content: string): boolean {
   const lines = content.split('\n').map((line) => line.trim()).filter((line) => line !== '')
   const last = lines.at(-1)
   if (!last) return false
+  // "…찾아 드릴게요. 잠시만 기다려 주세요." — 기다리라고 하고 끝냈는데 돌고 있는 도구가 없다: 사용자는 오지 않을 답을 기다린다.
+  // 실측(gemma4:e4b, Mac): 파일 복사 · 파일 찾기 · 없는 파일 읽기 · 날씨에서 이 말로 끝내고 도구를 부르지 않은 것이 가장 흔한 실패였다
+  // (마지막 문장만 보던 때에는 "기다려 주세요" 가 예고로 읽히지 않아 떠밀지 못했다).
+  if (TELLS_TO_WAIT.test(last)) return true
   if (/[?？]["'”’)\]]*$/.test(last)) return false
   if (/[:：]$/.test(last)) return true
   const sentence = last.split(/(?<=[.!。])\s+/).at(-1) ?? last
@@ -102,6 +118,35 @@ export function writesToolCallAsText(content: string, toolNames: readonly string
   const asCommand = new RegExp(`^[\\s\\-*>$\`]*(?:${names})\\s*\\(?\\s*(?:["'{]|[A-Za-z]:[\\\\/]|[/~])`, 'm')
   return withArguments.test(content) || asCommand.test(content)
 }
+
+/**
+ * 도구 결과를 받고 아무 말도 하지 않은 모델에게 건네는 말.
+ * 실측(gemma4:e4b, Mac): 지역 없이 날씨를 물으면 get_weather 가 "어느 지역인지 물어보라" 고 답하는데, 4번 중 3번 그 뒤에 빈 답을 냈다 —
+ * 화면에는 "확인해 드릴게요. 잠시만 기다려 주세요." 만 남았다.
+ */
+const EMPTY_ANSWER_MESSAGE = `${'(자동 안내)'} 방금 도구 결과를 받고 아무 말도 하지 않았습니다. 위의 결과를 보고 사용자에게 답하세요. 결과가 사용자에게 물어보라는 것이면 그대로 물어보세요.`
+
+/**
+ * 답변이 파일을 찾지 않고, 어느 폴더에서 찾을지(그 파일이 어느 폴더에 있는지) 되묻는가.
+ * 실측(gemma4:e4b, Mac): 폴더를 말하지 않은 "대학교가 포함된 파일 찾아줘" · "성적증명서 파일 찾아줘" 에 프롬프트로 "되묻지 말고 홈 폴더에서 찾아" 라고
+ * 일러도 9번 중 7번 "어떤 폴더에서 찾으면 될까요? … 없으시면 홈 폴더 전체에서 검색하겠습니다" 하고 멈췄다.
+ * 무엇을 찾는지부터 모르는 답("어떤 파일을 찾으시나요?")은 사용자가 답해야 하므로 아니다.
+ */
+export function asksWhereToLook(content: string): boolean {
+  const sentences = content.split(/(?<=[.!?。？])\s+|\n+/).filter((sentence) => sentence.trim() !== '')
+  if (sentences.some((sentence) => /(어떤|무슨|어느)\s?(파일|문서|이름)[을를이가]?\s?(찾|말씀|원하|필요)|파일\s?이름[을를이가은는]?\s?[^.?!\n]{0,12}(알려|말씀해|무엇|뭐)/.test(sentence))) return false
+  return sentences.some(
+    (sentence) =>
+      /[?？]|(알려|말씀해|지정해|정해)\s?(주|줘)/.test(sentence) &&
+      (/(어느|어떤|무슨)\s?(폴더|경로|위치|곳|디렉터리|디렉토리|드라이브)[^?!\n]{0,60}(찾|검색|있는지|있나요|있을까요)/.test(sentence) ||
+        /어디(에서|서|에|를)?\s?[^?!\n]{0,12}(찾아|찾으면|찾을까|검색)/.test(sentence) ||
+        /어디(에|에서)?\s?(있는지|저장되어\s?있는지|두셨는지)[^?!\n]{0,20}(알려|말씀해)/.test(sentence))
+  )
+}
+
+/** 어느 폴더에서 찾을지 되묻는 모델에게 건네는 말 */
+const searchNudgeMessage = (root: string): string =>
+  `${'(자동 안내)'} 어느 폴더인지는 되묻지 않습니다. 사용자가 폴더를 말하지 않았으면 홈 폴더 아래 전체에서 찾습니다. 지금 search_files 를 path 는 "${root}", pattern 은 사용자가 찾는 이름에 들어 있을 글자만 적어서 호출하고, 찾은 결과를 사용자에게 알려 주세요.`
 
 const TEXT_CALL_NUDGE_MESSAGE =
   '(자동 안내) 방금 글로 적은 도구 호출은 실행되지 않았습니다. 아직 아무것도 바뀌지 않았습니다. 호출문을 글로 적지 말고, 지금 실제로 그 도구들을 호출하세요.'
@@ -163,17 +208,139 @@ export function claimsMailSent(answer: string): boolean {
     .some((sentence) => SENT_CLAIM.test(sentence) && !/않|못|안 보|실패/.test(sentence))
 }
 
+/** 메일이 나갔다고 말하는 줄을 걷어 낸 글 (보냈다는 말뿐이었다면 빈 글) */
+export function withoutSentClaims(answer: string): string {
+  return answer
+    .split('\n')
+    .filter((line) => !claimsMailSent(line))
+    .join('\n')
+    .trim()
+}
+
 /** 사용자가 메일을 보내 달라고 했는가 */
 const wantsMailSent = (userText: string): boolean => MAIL_REQUEST.test(userText) && /(보내|전송|발송|알려)/.test(userText)
 
 /**
  * 답변이 "이 내용으로 메일을 보내도 될까요?" 처럼 보내도 되는지 되묻는 말로 끝났는가.
  * "어느 주소로 보낼까요?" 처럼 모르는 것을 묻는 말은 아니다 (그건 사용자가 답해야 한다).
+ * 실측(gemma4:e4b, Mac): "이대로 발송해도 될까요?" · "메일 발송을 진행할까요?" 로도 묻는다.
  */
 export function asksToSendMail(content: string): boolean {
   const sentence = content.trim().split(/(?<=[.!?。？])\s+|\n+/).at(-1) ?? ''
-  if (/(어느|어떤|무엇|무슨|뭐|뭘|누구|어디|언제|몇)/.test(sentence)) return false
-  return /(보내도\s?(될까요|괜찮을까요|되겠습니까)|보내면\s?될까요|보낼까요|보내\s?드릴까요|전송할까요|발송할까요)[?？]["'”’)\]]*$/.test(sentence)
+  if (/(어느|어떤|어떻게|무엇|무슨|뭐|뭘|누구|어디|언제|몇)/.test(sentence)) return false
+  // 초안을 적어 보이고 "…라고 작성하면 될까요?" · "…로 작성해도 될까요?" (실측 gemma4:e4b: 15번 중 2번 이 말로 멈췄다)
+  if (/(작성|기재)(하면|해도|해서)\s?(될까요|괜찮을까요)[?？]["'”’)\]]*$/.test(sentence) && /["'“‘][^"'”’]{2,}["'”’]/.test(content)) return true
+  // "…로 작성하여 보내겠습니다. 바로 실행할까요?" — 다른 일을 묻는 말("정리를 먼저 진행할까요?")과 섞이지 않게 이 꼴만 받는다
+  if (/^(바로|이대로|그대로|그렇게)\s?(실행|진행)(할까요|해도\s?될까요)[?？]["'”’)\]]*$/.test(sentence.trim())) return true
+  return /(보내도\s?(될까요|괜찮을까요|되겠습니까)|보내면\s?될까요|보낼까요|보내\s?드릴까요|보내\s?드려도\s?(될까요|괜찮을까요)|(전송|발송)할까요|(전송|발송)해도\s?(될까요|괜찮을까요)|(전송|발송)을?\s?진행(할까요|해도\s?될까요))[?？]["'”’)\]]*$/.test(
+    sentence
+  )
+}
+
+/** 답을 문장으로 나눈다 (번호 목록은 줄마다 한 문장으로 본다) */
+const sentencesOf = (content: string): string[] => content.split(/(?<=[.!?。？])\s+|\n+/).filter((sentence) => sentence.trim() !== '')
+
+/**
+ * 답변이 메일의 제목 · 본문을 사용자에게 묻고 있는가.
+ * 실측(gemma4:e4b, Mac): "○○ 한테 내일 약속 잊지 말라고 메일 보내줘" 에 10번 중 10번 send_email 을 부르지 않고
+ * "제목과 본문은 어떻게 해드릴까요?" · "1. 메일 제목을 정해주시겠어요? 2. 본문 내용을 알려주시겠어요?" ·
+ * "누구에게 보내는 메일인지, 어떤 내용을 담아 보낼지 알려주시면 바로 보내 드릴게요." 하고 되물었다.
+ * 주소("받는 분의 주소를 알려 주시겠어요?")나 모르는 사실("휴가 기간을 알려주셔야 해요")을 묻는 말은 아니다.
+ */
+export function asksWhatToWrite(content: string): boolean {
+  return sentencesOf(content).some((sentence) => {
+    const aboutText =
+      /(제목|본문)/.test(sentence) ||
+      /(어떤|무슨)\s?(내용|말|메시지|문구)/.test(sentence) ||
+      /(내용|메시지)[을를이은는]?\s?(알려|말씀해|적어|정해)/.test(sentence) ||
+      /(넣고|추가하고|담고)\s?싶[가-힣]*\s?(내용|말)/.test(sentence)
+    if (!aboutText) return false
+    return /[?？]/.test(sentence) || /(알려|말씀해|정해|적어|확인해|입력해)\s?(주|줘)|필요(합니다|해요)/.test(sentence)
+  })
+}
+
+/**
+ * 답변이 받는 사람의 주소를 달라고 하는가 ("받는 분의 이메일 주소와 내용을 알려주시겠어요?").
+ * "주소는 확인했지만 제목이 필요합니다" 처럼 주소를 이미 안다는 말은 아니다.
+ */
+export function asksForAddress(content: string): boolean {
+  return sentencesOf(content).some((sentence) => /주소(?!\s?는)[^.?!\n]{0,40}(알려|말씀해|적어|입력해|가르쳐|필요)/.test(sentence))
+}
+
+/**
+ * 답변이 메일을 보내겠다 · 보내는 중이라고만 하고 끝났는가 (사용자에게 묻거나 부탁하는 말은 없다).
+ * 실측(gemma4:e4b, Mac): 제목과 내용을 다 말해 줬는데 "…메일을 보내겠습니다. 잠시만 기다려 주세요." 하고 멈췄다.
+ */
+export function saysSendingMail(content: string): boolean {
+  // 어디서든 사용자에게 묻거나 알려 달라고 했다면 대답을 기다리는 말이다 ("주소를 알려 주세요. 그러면 바로 보내겠습니다.")
+  if (/[?？]/.test(content) || /(알려|말씀해|적어|입력해|가르쳐|정해|확인해)\s?(주|줘)/.test(content)) return false
+  return sentencesOf(content).some(
+    (sentence) => /(보내|발송|전송)[가-힣\s]{0,10}(겠습니다|겠어요|게요|는 중|고 있습니다|고 있어요)/.test(sentence) && !/(않|못|으시면|하시면|주시면|으면|하면)/.test(sentence)
+  )
+}
+
+const MAIL_ADDRESS_WITH_PARTICLE = /[\w.+-]+@[\w-]+(\.[\w-]+)+\s*(한테|에게|께|으로|로|에)?/g
+
+/**
+ * 사용자가 메일에 담을 말을 했는가 ("…라고 메일 보내줘"). 주소와 "메일 보내줘" 뿐이면 아니다.
+ * 주소 · "메일" · "보내줘" 같은 말을 걷어 내고도 남는 말이 있는지를 본다.
+ * 넉넉하게 잡지 않는다: 담을 말이 없는데 있다고 보면, 감자가 사용자가 하지 않은 말로 메일을 지어 쓰게 된다.
+ */
+export function saysWhatToMail(talk: string): boolean {
+  const rest = talk
+    .replace(MAIL_ADDRESS_WITH_PARTICLE, ' ')
+    .replace(/(이메일|메일|e-?mail)(으로|을|를|로|도|은|는|이|가)?/gi, ' ')
+    .replace(/(보내|전송|발송)[가-힣]*/g, ' ')
+    .replace(/(써서|써\s?줘|작성해서|작성해\s?줘|하나|한\s?통|좀|지금|바로|빨리|싶어요?|싶은데|싶다|주세요|줄래|줘|부탁해요?|부탁)/g, ' ')
+  return (rest.match(/[가-힣A-Za-z0-9]/g) ?? []).length >= 4
+}
+
+/** 쓸 말을 감자에게 맡겼는가 ("알아서 써줘" · "네가 적당히 써") */
+const LEAVES_WRITING = /(알아서|적당히|대충|임의로|마음대로|맘대로|자동으로|네가|니가|너가|감자가)/
+/** 되물음에 그렇게 하라고 답했는가 ("응 보내줘" · "그냥 보내" · "그대로 해") */
+const GO_AHEAD = /^\s*(응|웅|어|네|넵|예|그래|좋아|오케이|ㅇㅇ|ok)(요|용)?(?![가-힣A-Za-z])|(그냥|그대로|이대로|그렇게)\s?[가-힣\s]{0,8}(보내|해|써|진행)|(보내|발송|전송)[가-힣]{0,2}\s?(줘|주세요|봐|라)?[.!~\s]*$/i
+/** 보내지 말라고 했는가 */
+const DECLINES_MAIL = /보내지\s?(마|말)|안\s?보내|보내면\s?안/
+/**
+ * 되물음에 그만두자고 답했는가 / 기다리라거나 직접 쓰겠다고 답했는가.
+ * 되물은 뒤의 짧은 대답에만 쓴다 — 처음 부탁하는 말에서는 "회의가 취소됐다고 메일 보내줘" 처럼 메일에 담을 말과 겹친다.
+ */
+const CANCELS_MAIL = /취소|그만|관둬|하지\s?마|안\s?해도|필요\s?없/
+const WAITS_MAIL = /잠깐|잠시만|기다려|나중에|(내가|제가)\s?[가-힣\s]{0,8}(쓸|정할|말할|알려|적을|고칠|부를)/
+const HOLDS_MAIL = new RegExp(`${CANCELS_MAIL.source}|${WAITS_MAIL.source}`)
+/**
+ * 이미 보낸 메일이 갔는지를 묻는 말인가 ("메일 발송됐어?" · "아까 메일 보냈어?"). 보내 달라는 말이 아니다.
+ * 좁게 잡는다: "작업이 완료됐다고 메일 보내줘" 처럼 보내 달라는 말이 함께 있으면 아니다.
+ */
+export function asksAboutSentMail(userText: string): boolean {
+  if (/(보내|전송해|발송해)\s?(줘|주세요|줄래|봐|라)/.test(userText)) return false
+  return /(보냈|갔|됐|되었|도착했|[송신]했)[가-힣]{0,3}\s*[?？!.~]*$/.test(userText.trim())
+}
+
+export type MailStall = 'confirm' | 'write' | 'unsent'
+
+/**
+ * 보내 달라고 한 메일을 두고 모델이 send_email 을 부르지 않은 채 답을 끝내려 할 때, 어떻게 멈췄는가.
+ *  - confirm: 보내도 되는지 되묻는다 ("이 내용으로 메일을 보내도 될까요?")
+ *  - write:   받는 주소와 담을 말을 이미 들었는데 제목 · 본문을 되묻는다
+ *  - unsent:  부르지도 않고 보냈다 · 보내겠다고만 한다
+ * 셋 다 한 번씩만 떠민다. 허락은 승인 카드가 받으므로, 떠밀어서 생기는 일은 카드가 일찍 뜨는 것뿐이다.
+ * 주소를 모르거나 담을 말이 없어서 묻는 것은 정상이므로 null 이다.
+ */
+export function mailStall(content: string, request: { userText: string; talk: string; awaited: boolean }): MailStall | null {
+  const { userText, talk, awaited } = request
+  if (DECLINES_MAIL.test(userText) || (awaited && HOLDS_MAIL.test(userText))) return null
+  if ((wantsMailSent(userText) || awaited) && asksToSendMail(content)) return 'confirm'
+  if (!(asksForMail(userText) || awaited)) return null
+  if (!MAIL_ADDRESS_IN_TEXT.test(talk)) return null
+  const told = saysWhatToMail(talk) || LEAVES_WRITING.test(userText) || (awaited && GO_AHEAD.test(userText))
+  // 주소를 달라고 하면 떠밀지 않는다: 사용자가 적은 주소가 받는 사람의 것이 아닐 수 있고("내 주소는 …인데 엄마한테 보내줘"),
+  // 그때 "주소는 이미 들었다" 고 떠밀면 엉뚱한 주소로 보내는 승인 카드가 뜬다.
+  // 사용자가 그 주소를 받는 사람으로 적었으면("choi@… 에게") 떠민다 (실측: 15번 중 1번, 적어 준 주소를 두고 "주소만 알려주시면" 하고 물었다).
+  if (told && asksWhatToWrite(content) && (!asksForAddress(content) || ADDRESSED_TO.test(talk))) return 'write'
+  if (asksAboutSentMail(userText)) return null
+  if (claimsMailSent(content) || saysSendingMail(content)) return 'unsent'
+  return null
 }
 
 /**
@@ -181,11 +348,64 @@ export function asksToSendMail(content: string): boolean {
  * 실측(gemma4:e4b): 주소·제목·내용을 다 말해 줘도 3번 중 3번 "이 내용으로 메일을 보내도 될까요?" 하고 멈췄다.
  * 허락은 승인 카드가 받는다 — 카드에 받는 사람과 본문이 그대로 보이므로, 글로 한 번 더 묻게 둘 까닭이 없다.
  */
-const MAIL_GO_AHEAD_MESSAGE = `${AUTO_NOTE} 사용자는 이미 메일을 보내 달라고 했습니다. 보낼 내용은 시스템이 승인 버튼과 함께 사용자에게 보여 주고 허락을 받으니, 되묻지 말고 지금 send_email 을 호출하세요.`
+const MAIL_GO_AHEAD_MESSAGE = `${AUTO_NOTE} 사용자는 이미 메일을 보내 달라고 했습니다. 보낼 내용은 시스템이 승인 버튼과 함께 사용자에게 보여 주고 허락을 받으니, 되묻지 말고 지금 send_email 을 호출하세요. 지금은 다른 말 없이 도구만 호출하고, 결과는 호출이 끝난 뒤에 알려 주세요.`
+
+/**
+ * 제목 · 본문을 되묻는 모델에게 건네는 말.
+ * 사용자가 하지 않은 말을 지어 넣지 않게 한다 (실측: "알아서 써줘" 뒤에 쓴 글에 "시간과 장소를 다시 확인해 주세요" 가 붙었다).
+ */
+const MAIL_WRITE_MESSAGE = `${AUTO_NOTE} 받는 사람의 주소와 메일에 담을 말은 사용자가 이미 했습니다. 제목과 본문은 사용자가 한 말에 맞게 직접 짧게 쓰고, 되묻지 말고 지금 send_email 을 호출하세요. 사용자가 말하지 않은 시간 · 장소 · 이름은 지어 넣지 마세요. 쓴 글은 시스템이 승인 버튼과 함께 사용자에게 보여 주고, 사용자는 거기서 고치거나 거절할 수 있습니다. 지금은 다른 말 없이 도구만 호출하고, 결과는 호출이 끝난 뒤에 알려 주세요.`
+
+/** 부르지도 않고 보냈다 · 보내겠다고만 한 모델에게 건네는 말 */
+const MAIL_UNSENT_MESSAGE = `${AUTO_NOTE} 방금 답에서 send_email 은 호출되지 않았고, 메일은 아직 나가지 않았습니다. 보냈다거나 보내겠다고 말로만 하지 말고, 지금 send_email 을 호출하세요. 사과나 설명 없이 도구만 호출하고, 결과는 호출이 끝난 뒤에 알려 주세요.`
 
 const MAIL_NOT_SENT_MESSAGE =
   '메일은 보내지지 않았어요. 감자가 보냈다고 말했지만 실제로 나간 메일은 없습니다. 보내려면 "지금 메일 보내줘"라고 다시 말해 주세요.'
 const MAIL_NOT_SENT_NOTE = `${AUTO_NOTE} 방금 메일을 보냈다고 답했지만 send_email 은 실행되지 않았고, 메일은 나가지 않았습니다. 사용자가 다시 보내 달라고 하면 send_email 을 호출하세요.`
+
+/** 사용자가 승인 카드에서 글을 고쳐서 보낸 메일의 도구 결과에 붙이는 말 */
+const MAIL_EDITED_NOTE = '(사용자가 승인하면서 제목이나 내용을 직접 고쳤습니다. 실제로 나간 글은 처음 쓴 글과 다르니, 내용을 다시 적지 말고 메일을 보냈다는 것만 짧게 알려 주세요.)'
+
+const MAIL_ADDRESS_IN_TEXT = /[\w.+-]+@[\w-]+(\.[\w-]+)+/
+/** 사용자가 주소를 받는 사람으로 적었다: "lee@example.com 한테" · "kim@example.com 으로" */
+const ADDRESSED_TO = /[\w.+-]+@[\w-]+(\.[\w-]+)+\s?(에게|한테|께|으로|로|앞으로)(?![가-힣])/
+/** 답변이 메일 이야기를 하고 있는가 (한국어로 답하다 중국어·영어로 새는 일이 있어 함께 본다) */
+const MENTIONS_MAIL = /(메일|邮件|郵件|e-?mail)/i
+
+/**
+ * 사용자가 메일을 보내 달라고 했는가. 주소만 적고 "여기로 보내줘" 라고 한 말도 해당한다.
+ * wantsMailSent 보다 좁다: "메일 내용을 알려줘" 처럼 보내는 일이 아닌 말과 "보내지 마" 는 뺀다.
+ */
+export function asksForMail(userText: string): boolean {
+  if (DECLINES_MAIL.test(userText)) return false
+  const sends = /(보내|전송|발송)/.test(userText)
+  if (MAIL_REQUEST.test(userText)) return sends || /메일로\s*(알려|전해)/.test(userText)
+  return sends && MAIL_ADDRESS_IN_TEXT.test(userText)
+}
+
+/**
+ * 답변이 사용자에게 묻거나 알려 달라고 하고 있는가 (받는 사람 주소나 보낼 내용을 되묻는 것은 정상이다).
+ * 끝 문장만 보지 않는다 — 실측(gemma4:e4b, Mac): "…받는 분 주소와 내용을 알려주시겠어요? 제목도 정해주시면 제가 바로 보내드리겠습니다."
+ * 처럼 묻고 나서 한마디를 덧붙이는데, 끝 문장만 보면 묻지 않은 것으로 읽혀 "메일은 보내지지 않았어요" 알림이 잘못 붙었다.
+ */
+function asksUser(content: string): boolean {
+  if (endsWithQuestion(content)) return true
+  return sentencesOf(content).some((sentence) => /[?？]["'”’)\]]*\s*$/.test(sentence) || /(알려|말씀해|적어|입력해|가르쳐|정해)\s?(주|줘)/.test(sentence))
+}
+
+/**
+ * 보내 달라고 한 메일을 두고 send_email 을 부르지도 않은 채 답이 끝났을 때 화면에 붙이는 말.
+ * 실측(qwen2.5:7b, Mac): 받는 사람을 말하지 않은 "군포 날씨 메일로 보내줘" 에 도구를 부르지 않고
+ * "승인이 필요합니다 … [승인 버튼] … 자세한 내용은 메일을 확인해보세요" 라고 답했고, "테스트 메일 하나 보내봐" 에는
+ * "보내드리겠습니다" 뒤에 중국어로 "邮件已发送成功" 이라고 답했다 — 둘 다 나간 메일이 없고, claimsMailSent 에도 걸리지 않았다.
+ * 계정을 연결하지 않은 컴퓨터에서는 사용자가 그 사실을 알 길이 없었다 (도구를 불러야 가드가 알려 주는데 부르지 않으므로).
+ */
+const MAIL_NOT_CONNECTED_MESSAGE =
+  '메일은 보내지지 않았어요. 이 컴퓨터에는 아직 메일 계정이 연결되어 있지 않아요. 감자를 우클릭해 "메일 계정 연결"에서 먼저 연결해 주세요.'
+const MAIL_NOT_CONNECTED_NOTE = `${AUTO_NOTE} 메일 계정이 연결되어 있지 않아 메일은 나가지 않았습니다. 사용자가 감자 메뉴의 "메일 계정 연결"에서 계정을 연결해야 보낼 수 있습니다. 그 전에는 메일을 보냈다거나 보내는 중이라고 말하지 마세요.`
+const MAIL_NOT_CALLED_MESSAGE =
+  '메일은 보내지지 않았어요. 감자가 보내는 것처럼 말했더라도 실제로 나간 메일은 없습니다. 받는 사람 주소와 보낼 내용을 함께 말해 주세요.'
+const MAIL_NOT_CALLED_NOTE = `${AUTO_NOTE} 방금 답에서 send_email 은 실행되지 않았고, 메일은 나가지 않았습니다. 받는 사람 주소나 보낼 내용을 모르면 사용자에게 물어보고, 둘 다 알면 send_email 을 호출하세요.`
 
 /** 인터넷에서 읽어 오는 도구 (이 PC 의 파일을 읽는 도구와 구별한다) */
 const ONLINE_READS: ReadonlySet<string> = new Set(['web_search', 'get_weather'])
@@ -247,6 +467,12 @@ export class Agent {
   private controller: AbortController | null = null
   /** 새 대화를 시작할 때마다 올라간다. 이전 대화의 실행이 뒤늦게 새 기록에 끼어드는 것을 막는다. */
   private generation = 0
+  /** 보내 달라고 한 메일이 아직 나가지 않은 채 대화가 이어지고 있다 (주소만 답한 다음 말도 메일 이야기로 본다) */
+  private awaitingMail = false
+  /** 그 메일을 두고 사용자가 한 말들 (받는 주소와 담을 말을 이미 했는지 보는 데 쓴다) */
+  private mailTalk: string[] = []
+  /** 이 대화에서 메일이 실제로 나간 적이 있다 ("메일 갔어?" 에 "보냈습니다" 라고 답한 것을 거짓말로 몰지 않는 데 쓴다) */
+  private mailDelivered = false
 
   constructor(private readonly options: AgentOptions) {}
 
@@ -260,11 +486,19 @@ export class Agent {
     this.options.guard.cancelPending()
   }
 
+  /** 사용자가 이 대화에서 직접 한 말 (에이전트가 끼워 넣은 자동 안내는 뺀다) */
+  userMessages(): string[] {
+    return this.history.filter((item) => item.role === 'user' && !item.content.startsWith(AUTO_NOTE)).map((item) => item.content)
+  }
+
   /** 새 대화 */
   reset(): void {
     this.generation++
     this.abort()
     this.history = []
+    this.awaitingMail = false
+    this.mailTalk = []
+    this.mailDelivered = false
   }
 
   async run(userText: string): Promise<void> {
@@ -282,6 +516,10 @@ export class Agent {
 
     emit({ type: 'run-start', runId })
     remember({ role: 'user', content: userText })
+    const mailWasAwaited = this.awaitingMail
+    const mailTalk = mailWasAwaited ? [...this.mailTalk, userText] : [userText]
+    this.awaitingMail = false
+    this.mailTalk = []
 
     let reason: RunEndReason = 'done'
     let message: string | undefined
@@ -300,12 +538,29 @@ export class Agent {
       /** 이 실행에서 메일을 보내려 했는가 / 실제로 나갔는가 (보내지 않고 보냈다고 말하는 답을 가려내는 데 쓴다) */
       let mailAttempted = false
       let mailSent = false
-      /** "보내도 될까요?" 하고 되물어서 한 번 떠밀었다 */
-      let mailNudged = false
+      /**
+       * 메일을 두고 이미 떠민 것 ("보내도 될까요?" · 제목과 본문 되묻기 · 부르지 않고 보냈다는 말). 하나에 한 번씩만 떠민다.
+       * 종류가 셋뿐이라 MAX_NUDGES 와 따로 센다 — 실측(gemma4:e4b): 제목을 되묻다가 → 초안을 보이며 보내도 되는지 묻다가 →
+       * "바로 보내겠습니다" 라고만 하는 식으로 세 가지를 차례로 거치기도 한다.
+       */
+      const mailNudged = new Set<MailStall>()
+      /**
+       * 메일을 두고 떠민 뒤, 아직 send_email 을 부르지 않았다. 이 사이에 모델이 하는 말("네, 알겠습니다. 바로 보내겠습니다" ·
+       * "죄송합니다. 바로 도구를 호출하겠습니다")은 자동 안내에 하는 대답이지 사용자에게 하는 말이 아니므로 화면에 남기지 않는다.
+       */
+      let answeringMailNudge = false
+      /** 어느 폴더에서 찾을지 되묻는 답 · 도구 결과 뒤의 빈 답은 한 번씩만 떠민다 */
+      let searchNudged = false
+      let emptyNudged = false
+      /** 바로 앞에서 도구 결과를 모델에게 돌려주었다 */
+      let afterTools = false
+      const { searchRoot } = this.options
+      const mailConnected = this.options.mailAccounts?.().length !== 0
       /** 보내려던 메일이 거절·차단되거나 실패했다 (그 뒤에는 다시 보내라고 떠밀지 않는다) */
       let mailRefused = false
-      /** 이 실행에서 감자가 한 말 전부 */
+      /** 이 실행에서 감자가 한 말 전부 / 마지막으로 한 말 */
       let spoken = ''
+      let lastAnswer = ''
       let finished = false
       for (let iteration = 0; iteration < maxToolIterations && !finished; iteration++) {
         signal.throwIfAborted()
@@ -363,6 +618,18 @@ export class Agent {
         }
         const calls = (inline ? inline.calls : requested).map(normalizeCall)
         spoken += `${content}\n`
+        lastAnswer = content
+        /** 방금 한 말을 화면에서 걷어 내고 kept 만 남긴다. 보냈다는 줄은 판정에 쓰는 spoken 에서도 뺀다 (대화 기록에는 그대로 남는다) */
+        const retract = (kept: string): void => {
+          if (!started || kept === content) return
+          emit({ type: 'assistant-replace', runId, messageId, text: kept })
+          spoken = `${spoken.slice(0, spoken.length - content.length - 1)}${withoutSentClaims(content)}\n`
+          lastAnswer = kept
+        }
+        if (answeringMailNudge && calls.some((call) => call.name === 'send_email')) {
+          retract('')
+          answeringMailNudge = false
+        }
         remember({
           role: 'assistant',
           content,
@@ -370,11 +637,29 @@ export class Agent {
         })
 
         if (calls.length === 0) {
-          // 보내 달라고 한 메일을 두고 보내도 되는지 되묻는다면, 승인 카드가 그 일을 하므로 바로 부르게 한 번 떠민다.
-          if (!mailNudged && !mailSent && !mailRefused && nudges < MAX_NUDGES && tools.traitsOf('send_email') && wantsMailSent(userText) && asksToSendMail(content)) {
-            mailNudged = true
+          const silentAfterTools = afterTools && content.trim() === ''
+          afterTools = false
+          // 보내 달라고 한 메일을 두고 send_email 을 부르지 않은 채 끝내려 하는가 (mailStall)
+          const stalled = !mailSent && !mailRefused && tools.traitsOf('send_email') ? mailStall(content, { userText, talk: mailTalk.join('\n'), awaited: mailWasAwaited }) : null
+          const stall = stalled !== null && !mailNudged.has(stalled) && (stalled === 'confirm' || mailConnected) ? stalled : null
+          // 보내도 되는지, 제목과 본문을 어떻게 할지 되묻는다면: 승인 카드가 그 일을 하므로 바로 부르게 떠민다.
+          if (stall === 'confirm' || stall === 'write') {
+            mailNudged.add(stall)
             nudges++
-            remember({ role: 'user', content: MAIL_GO_AHEAD_MESSAGE })
+            // 제목 · 본문을 묻는 말은 화면에서 걷어 낸다: 대답을 기다리지 않고 바로 승인 카드가 뜨므로, 남겨 두면 묻고서 제멋대로 한 것처럼 보인다.
+            // 처음부터 "이 내용으로 보내도 될까요?" 하고 물은 말은 남긴다 (바로 아래에 뜨는 승인 카드가 그 대답 자리다).
+            if (stall === 'write' || answeringMailNudge) retract('')
+            answeringMailNudge = true
+            remember({ role: 'user', content: stall === 'confirm' ? MAIL_GO_AHEAD_MESSAGE : MAIL_WRITE_MESSAGE })
+            continue
+          }
+          // 파일을 찾지 않고 어느 폴더에서 찾을지 되묻는다면: 홈 폴더 아래 전체에서 찾게 떠민다 (아직 아무 도구도 쓰지 않았을 때만).
+          // 되묻는 말은 화면에서 걷어 낸다: 대답을 기다리지 않고 바로 찾으므로, 남겨 두면 묻고서 제멋대로 한 것처럼 보인다.
+          if (!searchNudged && searchRoot && callCount === 0 && nudges < MAX_NUDGES && tools.traitsOf('search_files') && asksWhereToLook(content)) {
+            searchNudged = true
+            nudges++
+            retract('')
+            remember({ role: 'user', content: searchNudgeMessage(searchRoot) })
             continue
           }
           // 미뤄 둔 쓰기를 다시 부르지 않고 끝내려 한다면 (하지도 않은 일을 했다고 말하게 된다) 한 번 떠민다.
@@ -388,6 +673,25 @@ export class Agent {
           if (nudges < MAX_NUDGES && writesToolCallAsText(raw, llmTools.map((tool) => tool.function.name))) {
             nudges++
             remember({ role: 'user', content: TEXT_CALL_NUDGE_MESSAGE })
+            continue
+          }
+          // 부르지도 않고 메일을 보냈다 · 보내겠다고만 했다면 실제로 부르게 떠민다. 그래도 부르지 않으면 아래에서 화면에 바로잡는다.
+          if (stall === 'unsent') {
+            mailNudged.add(stall)
+            nudges++
+            // 보냈다는 말은 화면에서 걷어 낸다: 나간 메일이 없고, 곧 뜰 승인 카드와도 어긋난다.
+            // (대화 기록에는 모델이 한 말 그대로 남기고, 바로 뒤의 안내가 바로잡는다)
+            if (answeringMailNudge) retract('')
+            else if (claimsMailSent(content)) retract(withoutSentClaims(content))
+            answeringMailNudge = true
+            remember({ role: 'user', content: MAIL_UNSENT_MESSAGE })
+            continue
+          }
+          // 도구 결과를 받고 아무 말도 하지 않았다면, 그 결과를 사용자에게 말하게 한 번 떠민다.
+          if (silentAfterTools && !emptyNudged && nudges < MAX_NUDGES) {
+            emptyNudged = true
+            nudges++
+            remember({ role: 'user', content: EMPTY_ANSWER_MESSAGE })
             continue
           }
           // 다음 단계를 말로만 예고하고 멈췄다면, 몇 번까지는 이어서 하도록 떠민다.
@@ -420,20 +724,51 @@ export class Agent {
           remember({ role: 'tool', content: result, tool_name: call.name })
           if (call.name === 'send_email') {
             if (/^\[(오류|차단됨|거절됨)\]/.test(result)) mailRefused = true
-            else mailSent = true
+            else {
+              mailSent = true
+              if (generation === this.generation) this.mailDelivered = true
+            }
           }
           if (traits?.readOnly) readInThisTurn = true
           else deferredWrite = false
         }
+        afterTools = true
       }
 
       if (!finished) {
         reason = 'max-iterations'
         message = `도구를 ${maxToolIterations}번 연달아 써서 여기서 잠깐 멈췄어요. 이어서 하려면 "계속해줘"라고 말해 주세요.`
-      } else if (!mailSent && (mailAttempted || MAIL_REQUEST.test(userText)) && tools.traitsOf('send_email') && claimsMailSent(spoken)) {
-        // 나간 메일이 없는데 보냈다고 말했다: 화면에서 바로잡고, 다음 대화에서 모델도 알 수 있게 기록에 남긴다
-        message = MAIL_NOT_SENT_MESSAGE
-        remember({ role: 'user', content: MAIL_NOT_SENT_NOTE })
+      } else if (this.mailDelivered && !mailWasAwaited && !mailAttempted && asksAboutSentMail(userText)) {
+        // 앞서 실제로 나간 메일이 갔는지 묻는 말이다: "보냈습니다" 라는 답은 거짓말이 아니므로 바로잡는 말을 붙이지 않는다.
+        // (붙이면 "메일은 보내지지 않았어요 … 다시 말해 주세요" 가 떠서, 사용자가 같은 메일을 한 번 더 보내게 된다)
+      } else if (!mailSent && tools.traitsOf('send_email')) {
+        // 되물음에 그만두자고 했다 / 기다리라고 했다: 보내지 않은 것이 맞으므로 "보내지지 않았어요" 를 붙이지 않는다
+        // (실측: "아 취소. 안 보내도 돼" 에 "메일 발송은 취소되었습니다" 라고 바르게 답했는데도 알림이 붙었다)
+        const dropped = mailWasAwaited && (DECLINES_MAIL.test(userText) || CANCELS_MAIL.test(userText))
+        const waiting = mailWasAwaited && !dropped && WAITS_MAIL.test(userText)
+        // 사용자가 메일을 보내 달라고 했는가: 이번 말이 그렇거나, 주소·내용을 되물은 뒤 이어지는 메일 이야기다
+        const mailWanted = !dropped && !waiting && (asksForMail(userText) || (mailWasAwaited && (MAIL_ADDRESS_IN_TEXT.test(userText) || MENTIONS_MAIL.test(`${userText}\n${spoken}`))))
+        const connected = mailConnected
+        // 그만두자고 했는데 보냈다고 답한 것은 여전히 바로잡는다
+        const claimed = (mailAttempted || mailWanted || MAIL_REQUEST.test(userText) || ((dropped || waiting) && MENTIONS_MAIL.test(spoken))) && claimsMailSent(spoken)
+        if (!connected && (claimed || (mailWanted && !mailAttempted))) {
+          // 계정이 없으면 주소를 되묻는 것도 헛일이다: 도구를 부르지 않았어도 여기서 바로 알린다
+          message = MAIL_NOT_CONNECTED_MESSAGE
+          remember({ role: 'user', content: MAIL_NOT_CONNECTED_NOTE })
+        } else if (claimed) {
+          // 나간 메일이 없는데 보냈다고 말했다: 화면에서 바로잡고, 다음 대화에서 모델도 알 수 있게 기록에 남긴다
+          message = MAIL_NOT_SENT_MESSAGE
+          remember({ role: 'user', content: MAIL_NOT_SENT_NOTE })
+        } else if (mailWanted && !mailAttempted && !asksUser(lastAnswer)) {
+          // 보내 달라고 했는데 도구를 부르지도, 되묻지도 않고 끝났다 (보내는 척하는 글 · 다른 언어로 한 완료 보고)
+          message = MAIL_NOT_CALLED_MESSAGE
+          remember({ role: 'user', content: MAIL_NOT_CALLED_NOTE })
+        }
+        // 메일이 나가지 않은 채 대화가 이어진다: 다음 말이 주소뿐이어도 메일 이야기로 본다 (기다리라고 한 메일도 아직 남아 있다)
+        if ((mailWanted || waiting) && !mailAttempted && generation === this.generation) {
+          this.awaitingMail = true
+          this.mailTalk = mailTalk.slice(-6)
+        }
       }
     } catch (error) {
       if (signal.aborted) {
@@ -458,8 +793,9 @@ export class Agent {
   private async handleToolCall(runId: string, callId: string, call: ToolCall, signal: AbortSignal): Promise<string> {
     const { emit, guard, tools, audit, requestApproval, home } = this.options
     // 사용자가 채팅에서 한 말. 모델이 지어낸 값(말하지 않은 지역, 알려 준 적 없는 메일 주소)을 가려내는 데 쓴다
-    const said = this.history.filter((item) => item.role === 'user' && !item.content.startsWith(AUTO_NOTE)).map((item) => item.content)
-    call = groundToolCall(call, said)
+    const said = this.userMessages()
+    const callName = this.options.callName?.() ?? ''
+    call = groundToolCall(call, said, { callName })
     // 가드가 경로를 정규화하면(상대 경로 → 절대 경로) 그 인자로 다시 설명을 만든다.
     let description = describeTool(call.name, call.args)
     const base = (): { runId: string; callId: string; tool: string; kind: typeof description.kind; label: string } => ({
@@ -481,14 +817,17 @@ export class Agent {
     }
 
     let announced = false
+    /** 승인 카드에 보여 준 인자 (사용자가 카드에서 고쳤는지 견주는 데 쓴다) */
+    let shown: Record<string, unknown> | null = null
     const authorization = await guard.authorize(call, traits, {
       signal,
-      onApprovalNeeded: (requestId, args) => {
+      onApprovalNeeded: (requestId, args, options) => {
         announced = true
+        shown = args
         description = describeTool(call.name, args)
         emit({ type: 'tool-start', ...base(), status: 'awaiting' })
         emit({ type: 'status', runId, text: '허락을 기다리는 중...' })
-        requestApproval(buildApprovalRequest(requestId, callId, call.name, args, home, said))
+        requestApproval(buildApprovalRequest(requestId, callId, call.name, args, home, said, { senders: options?.senders, callName }))
       }
     })
 
@@ -520,6 +859,9 @@ export class Agent {
     emit({ type: 'status', runId, text: description.progress })
 
     const decision = ticket.approval === 'user' ? 'approved' : 'auto'
+    // 사용자가 승인 카드에서 메일 글을 고쳤는가: 티켓에는 가드가 다시 검사한 고친 글이 담겨 있고, 그것이 나간다
+    const before = shown as Record<string, unknown> | null
+    const edited = call.name === 'send_email' && before !== null && (ticket.args.subject !== before.subject || ticket.args.body !== before.body)
     try {
       const result = await tools.execute(ticket, signal)
       emit({ type: 'tool-end', runId, callId, status: result.isError ? 'error' : 'done', result: clip(result.text, RESULT_LIMIT_FOR_UI) })
@@ -528,11 +870,13 @@ export class Agent {
         args: { ...ticket.args },
         decision,
         outcome: result.isError ? 'error' : 'ok',
-        detail: result.isError ? result.text : undefined,
+        detail: result.isError ? result.text : edited ? '사용자가 승인 카드에서 제목·본문을 고침' : undefined,
         durationMs: Date.now() - startedAt
       })
       const text = clip(result.text, RESULT_LIMIT_FOR_MODEL)
-      return result.isError ? `[오류] ${text}` : text
+      if (result.isError) return `[오류] ${text}`
+      // 모델이 쓴 글과 나간 글이 다르다: 제 글을 보낸 것처럼 다시 읊지 않게 알려 준다
+      return edited ? `${text}\n${MAIL_EDITED_NOTE}` : text
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error)
       emit({ type: 'tool-end', runId, callId, status: 'error', result: signal.aborted ? '작업을 멈췄어요.' : detail })

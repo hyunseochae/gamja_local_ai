@@ -185,6 +185,8 @@ describe('감자 크기·자리 설정', () => {
   it('감자가 올라앉을 수 있는 창은 기본이 웹 브라우저들이고, 프로그램 이름은 실행 파일 이름으로 다듬는다', () => {
     expect(parseConfig({}, dir).ui.perchApps).toEqual(expect.arrayContaining(['chrome', 'msedge', 'whale', 'firefox']))
     expect(parseConfig({ ui: { perchApps: ['Chrome.EXE', ' msedge ', 'chrome', 'C:\\Apps\\Code.exe'] } }, dir).ui.perchApps).toEqual(['chrome', 'msedge', 'code'])
+    // Mac 의 앱 이름으로 적어도 같은 이름이 된다 (config.yaml 은 여러 컴퓨터가 함께 쓴다)
+    expect(parseConfig({ ui: { perchApps: ['Google Chrome', 'Safari', 'chrome', 'Visual Studio Code.app'] } }, dir).ui.perchApps).toEqual(['chrome', 'safari', 'visual studio code'])
     // 비우면 감자는 바닥에만 선다
     expect(parseConfig({ ui: { perchApps: [] } }, dir).ui.perchApps).toEqual([])
     expect(() => parseConfig({ ui: { perchApps: 'chrome' } }, dir)).toThrow()

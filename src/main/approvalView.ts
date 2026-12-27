@@ -1,5 +1,6 @@
 /** 승인 카드에 보여 줄 "실행 내용 미리보기"를 만든다. */
 import fs from 'node:fs'
+import { MAIL_BODY_MAX, MAIL_SUBJECT_MAX } from '@shared/mail'
 import { deviceName } from '@shared/platform'
 import { baseName, describeTool, folderName, parentPath, shortenPath } from '@shared/toolLabels'
 import type { ApprovalDetail, ApprovalRequest } from '@shared/types'
@@ -42,7 +43,9 @@ export function buildApprovalRequest(
   args: Record<string, unknown>,
   home: string,
   /** 사용자가 채팅에서 한 말들. 주면, 거기에 없는 메일 주소를 카드에서 따로 알린다 */
-  said?: readonly string[]
+  said?: readonly string[],
+  /** senders = 고를 수 있는 보내는 메일 계정들, callName = 감자가 사용자를 부르는 이름 */
+  options: { senders?: readonly string[]; callName?: string } = {}
 ): ApprovalRequest {
   const description = describeTool(tool, args)
   // 화면에 보이는 경로는 완성형(NFC)으로: macOS 의 실경로는 한글이 자모로 풀려(NFD) 있을 수 있다
@@ -133,11 +136,20 @@ export function buildApprovalRequest(
       if (unsaid.length > 0) {
         details.push({ kind: 'warning', value: `대화에서 알려 준 적이 없는 주소예요: ${unsaid.join(', ')}. 감자가 파일이나 검색 결과에서 가져왔을 수 있으니 맞는 주소인지 꼭 확인해 주세요.` })
       }
-      details.push({ kind: 'path', label: '보내는 곳', value: str(args.from) })
-      details.push({ kind: 'path', label: '제목', value: str(args.subject) })
+      // 계정이 둘 이상이면 어느 계정으로 보낼지 감자가 정하지 않는다: 사용자가 여기서 골라야 승인할 수 있다
+      const senders = [...(options.senders ?? [])]
+      if (senders.length > 1) details.push({ kind: 'choice', field: 'from', label: '어느 계정으로 보낼까요?', options: senders, value: senders.includes(str(args.from)) ? str(args.from) : '' })
+      else details.push({ kind: 'path', label: '보내는 곳', value: str(args.from) })
+      // 제목과 본문은 승인하기 전에 고칠 수 있다. 고친 글은 가드가 다시 검사하고, 그 글이 그대로 나간다.
+      details.push({ kind: 'input', field: 'subject', label: '제목', value: str(args.subject), multiline: false, max: MAIL_SUBJECT_MAX })
       // 본문은 자르지 않는다: 보이지 않는 부분에 무엇이 실려 나가는지 모른 채 승인하게 해서는 안 된다
-      details.push({ kind: 'text', label: '보낼 내용', value: body, note: `${body.length.toLocaleString('ko-KR')}자` })
-      details.push({ kind: 'warning', value: `이 ${deviceName(process.platform)} 밖으로 나가는 메일이에요. 받는 사람과 내용을 끝까지 확인해 주세요.` })
+      details.push({ kind: 'input', field: 'body', label: '보낼 내용', value: body, multiline: true, max: MAIL_BODY_MAX })
+      // 감자가 사용자를 부르는 호칭이 글에 남아 있다 (부르는 말은 grounding.ts 가 걷어 내고, 문장 속의 것만 남는다)
+      const callName = options.callName ?? ''
+      if (callName !== '' && `${str(args.subject)}\n${body}`.includes(callName)) {
+        details.push({ kind: 'warning', value: `글에 "${callName}"이라는 말이 들어 있어요. 감자가 부르는 이름이라 받는 사람에게는 맞지 않을 수 있으니, 필요하면 위에서 고쳐 주세요.` })
+      }
+      details.push({ kind: 'warning', value: `이 ${deviceName(process.platform)} 밖으로 나가는 메일이에요. 받는 사람과 내용을 끝까지 확인해 주세요. 제목과 내용은 여기서 바로 고칠 수 있어요.` })
       summary = `${to[0] ?? ''}${to.length > 1 ? ` 외 ${to.length - 1}명` : ''}에게 메일을 보내요`
       break
     }

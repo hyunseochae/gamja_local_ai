@@ -4,6 +4,8 @@
 export const MAIL_MAX_RECIPIENTS = 5
 export const MAIL_SUBJECT_MAX = 200
 export const MAIL_BODY_MAX = 10_000
+/** 연결해 둘 수 있는 메일 계정 수 */
+export const MAIL_MAX_ACCOUNTS = 5
 
 /**
  * 메일 주소: `이름@도메인` 꼴의 영문 주소만 받는다.
@@ -45,18 +47,15 @@ export const MAIL_PRESETS: readonly MailPreset[] = [
   { id: 'naver', label: '네이버', host: 'smtp.naver.com', port: 465, hint: '네이버 메일 환경설정의 "POP3/IMAP 설정"에서 SMTP 사용을 켜고, 2단계 인증을 켠 뒤 만든 "애플리케이션 비밀번호"를 적어 주세요.' }
 ]
 
-/** 화면에 보여 주는 메일 계정 상태. 비밀번호는 Main 밖으로 나가지 않는다 */
+/** 화면에 보여 주는 연결된 메일 계정 하나. 비밀번호는 Main 밖으로 나가지 않는다 */
 export interface MailAccountView {
-  connected: boolean
-  /** 보내는 주소. 연결되지 않았으면 빈 문자열 */
+  /** 보내는 주소 */
   address: string
   host: string
   port: number
   /** 비밀번호를 디스크에 저장했는가 (false 면 감자를 끌 때까지만 기억한다) */
   persisted: boolean
 }
-
-export const NO_MAIL_ACCOUNT: MailAccountView = { connected: false, address: '', host: '', port: 465, persisted: false }
 
 export interface MailConnectRequest {
   host: string
@@ -66,4 +65,5 @@ export interface MailConnectRequest {
   password: string
 }
 
-export type MailConnectResult = { ok: true; account: MailAccountView } | { ok: false; error: string }
+/** account = 방금 연결한 계정, accounts = 연결된 계정 전부 */
+export type MailConnectResult = { ok: true; account: MailAccountView; accounts: MailAccountView[] } | { ok: false; error: string }

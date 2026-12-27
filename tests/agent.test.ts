@@ -7,7 +7,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import type { AgentEvent, ApprovalRequest } from '../src/shared/types'
-import { Agent, endsWithUnfulfilledIntent, isRepeating, writesToolCallAsText } from '../src/main/agent'
+import { Agent, asksWhereToLook, endsWithUnfulfilledIntent, isRepeating, writesToolCallAsText, type AgentOptions } from '../src/main/agent'
 import { AuditLog } from '../src/main/audit'
 import { Guard, normalizeAllowedDirectories, type GuardPolicy } from '../src/main/guard'
 import type { LlmChunk, LlmClient, LlmMessage } from '../src/main/llm'
@@ -63,7 +63,8 @@ function harness(
   turns: LlmChunk[][],
   onApproval?: (request: ApprovalRequest, guard: Guard) => void,
   maxToolIterations = 5,
-  scopes: Partial<GuardPolicy> = {}
+  scopes: Partial<GuardPolicy> = {},
+  extra: Partial<AgentOptions> = {}
 ): Harness {
   const guard = new Guard(
     {
@@ -119,7 +120,8 @@ function harness(
     systemPrompt: () => 'system',
     maxToolIterations,
     historyCharBudget: 10_000,
-    home: root
+    home: root,
+    ...extra
   })
   const auditLines = (): Record<string, unknown>[] =>
     fs.existsSync(auditPath)
@@ -505,7 +507,13 @@ describe('말만 하고 멈춘 모델 떠밀기', () => {
       '먼저 폴더를 살펴볼게요',
       '파일을 옮길게요!',
       '이제 폴더를 만듭니다:',
-      '정리를 시작합니다.\n\n먼저 다운로드 폴더를 확인하겠습니다.'
+      '정리를 시작합니다.\n\n먼저 다운로드 폴더를 확인하겠습니다.',
+      // 기다리라고 하고 끝낸 답 (gemma4:e4b 가 Mac 에서 실제로 한 답 — 도구는 부르지 않았다)
+      "네, 대장님. 다운로드 폴더에 있는 '견적서_최종.pdf' 파일을 AI_Workspace 폴더로 복사해 드릴게요. 잠시만 기다려 주세요.",
+      '대장님, 내일 날씨를 확인해 드릴게요. 잠시만 기다려 주세요.',
+      '대장님, 어떤 폴더에서 찾으면 될까요? 폴더를 말씀해주시지 않아서 홈 폴더 전체에서 "대학교"가 들어간 파일을 찾아보겠습니다. 잠시만 기다려 주세요.',
+      '바로 찾아볼게요. 조금만 기다려 주시겠어요? 😊',
+      '확인 중입니다. 잠깐만 기다려주세요!'
     ]) {
       expect(endsWithUnfulfilledIntent(text), text).toBe(true)
     }
@@ -569,6 +577,89 @@ describe('말만 하고 멈춘 모델 떠밀기', () => {
     expect(h.llm.seen[1].at(-1)).toMatchObject({ role: 'user' })
     expect(h.llm.seen[1].at(-1)?.content).toContain('도구로 실행')
     expect(h.events.at(-1)).toMatchObject({ type: 'run-end', reason: 'done' })
+  })
+
+  it('기다리라고 하고 멈추면 이어서 하도록 한 번 더 시킨다', async () => {
+    const h = harness([[{ content: '폴더 크기를 확인해 드릴게요. 잠시만 기다려 주세요.' }], [call('directory_tree', { path: '.' })], [{ content: '3바이트예요.' }]])
+    await h.agent.run('얼마나 커?')
+    expect(h.executed).toEqual([{ name: 'directory_tree', args: { path: allowed } }])
+    expect(h.llm.seen[1].at(-1)?.content).toContain('도구로 실행')
+  })
+
+  it('도구 결과를 받고 아무 말도 하지 않으면, 결과를 말하도록 한 번 떠민다', async () => {
+    const h = harness([[{ content: '확인해 드릴게요.' }, call('directory_tree', { path: '.' })], [{ content: '' }], [{ content: '3바이트예요.' }]])
+    await h.agent.run('얼마나 커?')
+    expect(h.llm.seen).toHaveLength(3)
+    expect(h.llm.seen[2].at(-1)).toMatchObject({ role: 'user' })
+    expect(h.llm.seen[2].at(-1)?.content).toContain('아무 말도 하지 않았습니다')
+    expect(h.events.filter((event) => event.type === 'token').map((event) => (event.type === 'token' ? event.text : '')).join('')).toContain('3바이트예요.')
+
+    // 한 번만 떠민다. 도구를 쓰지 않은 빈 답은 떠밀지 않는다
+    const silent = harness([[call('directory_tree', { path: '.' })], [{ content: '' }]])
+    await silent.agent.run('얼마나 커?')
+    expect(silent.llm.seen).toHaveLength(3)
+    const empty = harness([[{ content: '' }]])
+    await empty.agent.run('안녕')
+    expect(empty.llm.seen).toHaveLength(1)
+  })
+
+  it('어느 폴더에서 찾을지 되묻는 말 가려내기 (gemma4:e4b 가 Mac 에서 실제로 한 답)', () => {
+    for (const text of [
+      "대장님, '대학교'가 포함된 파일을 찾아드릴게요. 어떤 폴더에서 찾으면 될까요? 혹시 지정해주시는 폴더가 없으시면 홈 폴더 전체에서 검색하겠습니다.",
+      "대장님, '대학교'가 포함된 파일을 찾으려면 어떤 폴더에서 검색을 시작할까요? 혹시 특정 폴더를 말씀해주시지 않으면 홈 폴더 전체에서 찾아보겠습니다.",
+      '대장님, 성적증명서 파일을 찾아 드릴게요. 어떤 폴더에서 찾으면 될까요? 혹시 특정 이름이나 파일 형식이 있으신가요?',
+      '대장님, 성적증명서 파일을 찾으려면 어떤 폴더에서 찾아야 할지 알려주시겠어요? 아니면 홈 폴더 전체에서 찾아 드릴까요?',
+      '대장님, 성적증명서 파일을 찾으시려면 어떤 폴더에서 찾아드릴까요? 혹시 특정 이름이나 파일 종류를 알고 계시면 알려주세요. 😊',
+      '어느 폴더에서 찾을까요?',
+      "먼저 회의록 파일의 내용을 읽어와야 합니다. 어떤 경로에 '회의록_12월.txt' 파일이 있는지 알려주시겠어요?",
+      '어디에서 찾아볼까요?',
+      '그 파일이 어디에 있는지 알려 주시겠어요?'
+    ]) {
+      expect(asksWhereToLook(text), text).toBe(true)
+    }
+    for (const text of [
+      '어떤 폴더를 정리할까요?',
+      '어느 폴더에 저장할까요?',
+      '어떤 파일을 찾으시나요? 어느 폴더에서 찾을까요?',
+      '파일 이름을 알려 주시면 어느 폴더에 있는지 찾아볼게요.',
+      '어떤 폴더에서도 찾을 수 없었어요.',
+      '다운로드 폴더에서 5개를 찾았어요. 더 찾아볼까요?',
+      '어느 지역의 날씨가 궁금하신가요?',
+      ''
+    ]) {
+      expect(asksWhereToLook(text), text).toBe(false)
+    }
+  })
+
+  it('폴더를 말하지 않은 파일 찾기에 어느 폴더인지 되물으면, 홈 폴더 아래 전체에서 찾게 떠민다', async () => {
+    fs.mkdirSync(path.join(allowed, '서류'))
+    fs.writeFileSync(path.join(allowed, '서류', '강원대학교_입학원서.pdf'), 'x')
+    fs.writeFileSync(path.join(allowed, '(붙임) 강원대학교 장학금 안내.hwp'), 'x')
+    fs.writeFileSync(path.join(allowed, '고등학교 생활기록부.pdf'), 'x')
+    const question = "대장님, '대학교'가 포함된 파일을 찾아드릴게요. 어떤 폴더에서 찾으면 될까요?"
+    const script = (): LlmChunk[][] => [[{ content: question }], [call('search_files', { path: allowed, pattern: '대학교*' })], [{ content: '두 개를 찾았어요.' }]]
+    const h = harness(script(), undefined, 5, {}, { searchRoot: allowed })
+    await h.agent.run('대학교가 포함된 파일 찾아줘')
+    expect(h.llm.seen).toHaveLength(3)
+    expect(h.llm.seen[1].at(-1)?.content).toContain('search_files')
+    expect(h.llm.seen[1].at(-1)?.content).toContain(allowed)
+    // 되물은 말은 화면에서 걷어 낸다
+    expect(h.events.filter((event) => event.type === 'assistant-replace')).toMatchObject([{ text: '' }])
+    // "대학교*" 로 찾아도 이름 가운데에 든 것을 하위 폴더까지 찾는다
+    const found = h.llm.seen[2].at(-1)?.content ?? ''
+    expect(found).toContain('강원대학교_입학원서.pdf')
+    expect(found).toContain('(붙임) 강원대학교 장학금 안내.hwp')
+    expect(found).not.toContain('고등학교')
+
+    // 찾기 시작할 곳을 모르면(허용 폴더만 읽는 설정) 되묻는 답을 그대로 둔다
+    const scoped = harness(script())
+    await scoped.agent.run('대학교가 포함된 파일 찾아줘')
+    expect(scoped.llm.seen).toHaveLength(1)
+
+    // 이미 찾아본 뒤에 묻는 것은 그대로 둔다
+    const searched = harness([[call('search_files', { path: allowed, pattern: '졸업증명서' })], [{ content: '찾지 못했어요. 어느 폴더에서 더 찾아볼까요?' }]], undefined, 5, {}, { searchRoot: allowed })
+    await searched.agent.run('졸업증명서 찾아줘')
+    expect(searched.llm.seen).toHaveLength(2)
   })
 
   it('사용자에게 되묻는 답변은 그대로 끝낸다', async () => {

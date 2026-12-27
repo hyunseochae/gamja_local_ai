@@ -74,11 +74,35 @@ describe('이름으로 찾기 (search_files)', () => {
     expect(nameMatcher('**/*.pdf')('a.pdf')).toBe(true)
     expect(nameMatcher('.pdf')('a.pdf')).toBe(true)
     expect(nameMatcher('회의')('3월 회의록.docx')).toBe(true)
-    expect(nameMatcher('보고서*')('분기 보고서.pdf')).toBe(false)
+    expect(nameMatcher('보고서*.pdf')('분기 보고서 최종.PDF')).toBe(true)
+    expect(nameMatcher('보고서*.pdf')('분기 보고서.hwp')).toBe(false)
+    expect(nameMatcher('*.pdf')('a.pdf.bak')).toBe(false)
+    expect(nameMatcher('*')('아무 이름')).toBe(true)
     expect(nameMatcher('a.b')('axb')).toBe(false)
     // macOS 에서 만든 파일은 한글 이름이 자모로 풀려(NFD) 있다
     expect(nameMatcher('회의')('3월 회의록.docx'.normalize('NFD'))).toBe(true)
     expect(nameMatcher('회의*'.normalize('NFD'))('회의록.docx')).toBe(true)
+  })
+
+  it('별표가 어디에 붙든, 이름에 그 글자가 들어 있으면 찾는다', () => {
+    // gemma4:e4b 가 "대학교가 포함된 파일 찾아줘" 에 실제로 쓴 패턴은 "대학교*" 였고, 이름은 모두 "○○대학교 …" 꼴이었다
+    const names = ['(붙임) 강원대학교 장학금 안내.hwp', '2026 서울대학교 성적증명서.pdf', '강원대학교_입학원서.pdf', '대학교 목록.xlsx', '부산대학교 합격통지서.pdf'.normalize('NFD')]
+    for (const pattern of ['대학교', '대학교*', '*대학교', '*대학교*', '대학교.*', '*대학교*.*', '**/대학교*', ' 대학교 ']) {
+      for (const name of names) expect(nameMatcher(pattern)(name), `${pattern} ↔ ${name.normalize('NFC')}`).toBe(true)
+      expect(nameMatcher(pattern)('고등학교 생활기록부.pdf'), pattern).toBe(false)
+    }
+    expect(nameMatcher('강원대학교*')('(붙임) 강원대학교 장학금 안내.hwp')).toBe(true)
+    expect(nameMatcher('강원대학교*')('2026 서울대학교 성적증명서.pdf')).toBe(false)
+    expect(nameMatcher('보고서*')('분기 보고서.pdf')).toBe(true)
+    // 확장자가 붙은 패턴은 확장자까지 맞아야 한다
+    expect(nameMatcher('*대학교*.pdf')('강원대학교_입학원서.pdf')).toBe(true)
+    expect(nameMatcher('*대학교*.pdf')('(붙임) 강원대학교 장학금 안내.hwp')).toBe(false)
+    // 띄어쓰기가 달라도 찾는다
+    expect(nameMatcher('강원 대학교')('강원대학교_입학원서.pdf')).toBe(true)
+    expect(nameMatcher('서울대학교성적증명서')('2026 서울대학교 성적증명서.pdf')).toBe(true)
+    // 글자 그대로 견준다 (정규식 기호가 뜻을 갖지 않는다)
+    expect(nameMatcher('(붙임)')('(붙임) 강원대학교 장학금 안내.hwp')).toBe(true)
+    expect(nameMatcher('a+b')('aab.txt')).toBe(false)
   })
 
   it('하위 폴더까지 찾되, 무거운 폴더·숨김 폴더·읽으면 안 되는 곳은 들어가지 않는다', async () => {

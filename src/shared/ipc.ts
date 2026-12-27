@@ -14,6 +14,7 @@ export const IPC = {
   setUserName: 'ui:set-user-name',
   mailConnect: 'mail:connect',
   mailDisconnect: 'mail:disconnect',
+  openLink: 'ui:open-link',
   command: 'ui:command',
   send: 'agent:send',
   abort: 'agent:abort',

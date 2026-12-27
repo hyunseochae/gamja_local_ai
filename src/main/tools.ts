@@ -431,8 +431,14 @@ export function createBuiltinTools(deps: BuiltinDependencies): BuiltinTool[] {
       parameters: {
         type: 'object',
         properties: {
-          path: { type: 'string', description: '찾기 시작할 폴더의 절대 경로' },
-          pattern: { type: 'string', description: '이름 패턴. 예: "*.pdf", "보고서*", "회의"(이름에 그 글자가 든 것)' }
+          path: {
+            type: 'string',
+            description:
+              deps.home && canRead(deps.home)
+                ? `찾기 시작할 폴더의 절대 경로. 사용자가 폴더를 말하지 않았으면 홈 폴더 ${deps.home} 를 적는다 (그 아래 전체에서 찾는다)`
+                : '찾기 시작할 폴더의 절대 경로'
+          },
+          pattern: { type: 'string', description: '이름에 들어 있는 글자. 예: "대학교"(이름 어디에든 그 글자가 든 것), "*.pdf"(확장자가 pdf 인 것)' }
         },
         required: ['path', 'pattern']
       },

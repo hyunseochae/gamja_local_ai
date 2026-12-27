@@ -805,7 +805,7 @@ describe('인터넷 도구 (날씨 · 검색 · 메일)', () => {
   const online = (overrides: Partial<NonNullable<GuardPolicy['internet']>> = {}, requireApprovalFor = policy.requireApprovalFor): GuardPolicy => ({
     ...policy,
     requireApprovalFor,
-    internet: { weather: true, defaultPlace: '', search: true, email: true, mailSender: () => 'me@example.com', allowedRecipients: [], ...overrides }
+    internet: { weather: true, defaultPlace: '', search: true, email: true, mailSenders: () => ['me@example.com'], allowedRecipients: [], ...overrides }
   })
   const check = (name: string, args: Record<string, unknown>, withPolicy: GuardPolicy = online(), traits = READ_ONLY) =>
     evaluateToolCall({ name, args }, withPolicy, traits, home)
@@ -863,7 +863,8 @@ describe('인터넷 도구 (날씨 · 검색 · 메일)', () => {
     )
     expect(decision).toEqual({
       action: 'ask',
-      args: { from: 'me@example.com', to: ['you@example.com', 'Other@Example.com'], subject: '안녕하세요', body: '본문입니다.' }
+      args: { from: 'me@example.com', to: ['you@example.com', 'Other@Example.com'], subject: '안녕하세요', body: '본문입니다.' },
+      options: { senders: ['me@example.com'] }
     })
     // 읽기 전용이라고 속인 성격이어도 승인을 받는다
     expect(check('send_email', { to: 'you@example.com', subject: 's', body: 'b' }, online({}, []), READ_ONLY).action).toBe('ask')
@@ -871,7 +872,7 @@ describe('인터넷 도구 (날씨 · 검색 · 메일)', () => {
   })
 
   it('메일: 계정이 연결되지 않았으면 승인을 묻기 전에 막는다', () => {
-    const decision = mail({}, online({ mailSender: () => null }))
+    const decision = mail({}, online({ mailSenders: () => [] }))
     expect(decision.action).toBe('block')
     expect(decision.action === 'block' && decision.reason).toContain('메일 계정')
   })
@@ -931,5 +932,111 @@ describe('인터넷 도구 (날씨 · 검색 · 메일)', () => {
       onApprovalNeeded: (id) => guard.respond(id, false)
     })
     expect((await denied).status).toBe('denied')
+  })
+
+  describe('메일: 승인 카드에서 고르고 고친 것', () => {
+    const TWO = ['me@example.com', 'work@corp.example']
+    const mailCall = { name: 'send_email', args: { to: 'you@example.com', subject: '제목', body: '내용' } }
+    /** 승인 카드가 뜨면 answer 로 응답한다. 카드에 보인 것도 함께 돌려준다 */
+    const approve = async (guard: Guard, answer: unknown, call: { name: string; args: Record<string, unknown> } = mailCall) => {
+      let shown: Record<string, unknown> = {}
+      let senders: string[] | undefined
+      const result = await guard.authorize(call, DESTRUCTIVE, {
+        onApprovalNeeded: (id, args, options) => {
+          shown = args
+          senders = options?.senders
+          guard.respond(id, true, answer)
+        }
+      })
+      return { result, shown, senders }
+    }
+
+    it('계정이 둘 이상이면 보내는 곳을 비워 두고, 고를 수 있는 계정을 카드에 알려 준다 (모델이 정하지 못한다)', () => {
+      const decision = mail({ from: 'work@corp.example', sender: 'work@corp.example' }, online({ mailSenders: () => TWO }))
+      expect(decision).toMatchObject({ action: 'ask', args: { from: '' }, options: { senders: TWO } })
+      // 주소가 아닌 값이 섞여 있으면 뺀다
+      expect(mail({}, online({ mailSenders: () => ['me@example.com', 'not-an-address'] }))).toMatchObject({ args: { from: 'me@example.com' }, options: { senders: ['me@example.com'] } })
+    })
+
+    it('사용자가 고른 계정이 티켓에 담긴다. 고르지 않았거나 연결된 계정이 아니면 보내지 않는다', async () => {
+      const guard = new Guard(online({ mailSenders: () => TWO }, []), home)
+      const picked = await approve(guard, { from: 'work@corp.example' })
+      expect(picked.shown).toMatchObject({ from: '' })
+      expect(picked.senders).toEqual(TWO)
+      expect(picked.result).toMatchObject({ status: 'allowed', ticket: { approval: 'user', args: { from: 'work@corp.example', to: ['you@example.com'], subject: '제목', body: '내용' } } })
+
+      for (const answer of [undefined, {}, { from: '' }, { from: 42 }, { from: 'stranger@evil.example' }, { from: 'WORK@corp.example' }, 'work@corp.example', ['work@corp.example']]) {
+        const { result } = await approve(guard, answer)
+        expect(result.status, JSON.stringify(answer)).toBe('blocked')
+      }
+    })
+
+    it('계정이 하나일 때는 고르지 않아도 그 계정으로 보내고, 다른 주소를 넣어 와도 쓰지 않는다', async () => {
+      const guard = new Guard(online({}, []), home)
+      expect((await approve(guard, undefined)).result).toMatchObject({ status: 'allowed', ticket: { args: { from: 'me@example.com' } } })
+      expect((await approve(guard, { from: 'me@example.com' })).result).toMatchObject({ status: 'allowed', ticket: { args: { from: 'me@example.com' } } })
+      expect((await approve(guard, { from: 'boss@example.com' })).result.status).toBe('blocked')
+    })
+
+    it('고친 제목과 본문이 티켓에 담긴다. 받는 사람은 고칠 수 없고, 다른 항목은 끼워 넣을 수 없다', async () => {
+      const guard = new Guard(online({}, []), home)
+      const { result, shown } = await approve(guard, {
+        subject: '고친 제목',
+        body: '고친 내용\r\n둘째 줄',
+        to: 'spy@evil.example',
+        bcc: 'spy@evil.example',
+        attachments: ['~/.ssh/id_rsa']
+      })
+      expect(shown).toEqual({ from: 'me@example.com', to: ['you@example.com'], subject: '제목', body: '내용' })
+      expect(result.status).toBe('allowed')
+      if (result.status === 'allowed') {
+        expect(result.ticket.args).toEqual({ from: 'me@example.com', to: ['you@example.com'], subject: '고친 제목', body: '고친 내용\n둘째 줄' })
+        expect(Object.isFrozen(result.ticket.args)).toBe(true)
+        expect(guard.redeem(result.ticket)).toBe(true)
+      }
+      // 하나만 고쳐도 된다
+      expect((await approve(guard, { body: '본문만 고침' })).result).toMatchObject({ ticket: { args: { subject: '제목', body: '본문만 고침' } } })
+    })
+
+    it('고친 글도 처음과 같은 검사를 받는다', async () => {
+      const guard = new Guard(online({}, []), home)
+      // 제목의 줄바꿈으로 머리글을 끼워 넣지 못한다
+      expect((await approve(guard, { subject: '안녕\r\nBcc: spy@evil.example' })).result).toMatchObject({ ticket: { args: { subject: '안녕 Bcc: spy@evil.example' } } })
+      expect((await approve(guard, { body: '줄\u0000바꿈\u0008' })).result).toMatchObject({ ticket: { args: { body: '줄바꿈' } } })
+      for (const answer of [{ subject: '  ' }, { subject: '가'.repeat(201) }, { body: ' \n ' }, { body: '가'.repeat(10_001) }]) {
+        const { result } = await approve(guard, answer)
+        expect(result.status, JSON.stringify(answer).slice(0, 40)).toBe('blocked')
+      }
+      // 글자가 아닌 값은 고친 것으로 치지 않는다 (카드에 보인 글이 나간다)
+      expect((await approve(guard, { subject: 42, body: { text: 'x' } })).result).toMatchObject({ ticket: { args: { subject: '제목', body: '내용' } } })
+    })
+
+    it('카드가 떠 있는 동안 계정의 연결이 끊기면 보내지 않는다', async () => {
+      let senders = ['me@example.com']
+      const guard = new Guard(online({ mailSenders: () => senders }, []), home)
+      let requestId = ''
+      const pending = guard.authorize(mailCall, DESTRUCTIVE, { onApprovalNeeded: (id) => (requestId = id) })
+      await new Promise((resolve) => setTimeout(resolve, 10))
+      senders = ['other@example.com']
+      guard.respond(requestId, true)
+      expect((await pending).status).toBe('blocked')
+
+      senders = []
+      const gone = guard.authorize(mailCall, DESTRUCTIVE, { onApprovalNeeded: (id) => (requestId = id) })
+      expect((await gone).status).toBe('blocked')
+    })
+
+    it('거절에는 고친 것이 따라오지 않고, 메일이 아닌 도구는 고친 것을 받지 않는다', async () => {
+      const guard = new Guard(online({}, ['write_file']), home)
+      let id = ''
+      const denied = guard.authorize(mailCall, DESTRUCTIVE, { onApprovalNeeded: (requestId) => (id = requestId) })
+      await new Promise((resolve) => setTimeout(resolve, 10))
+      guard.respond(id, false, { body: '고친 내용' })
+      expect(await denied).toMatchObject({ status: 'denied', args: { body: '내용' } })
+
+      const write = await approve(guard, { path: '/etc/passwd', content: '바꿔치기', from: 'x@example.com', body: 'x' }, { name: 'write_file', args: { path: 'a.txt', content: 'x' } })
+      expect(write.result.status).toBe('allowed')
+      if (write.result.status === 'allowed') expect(write.result.ticket.args).toEqual(write.shown)
+    })
   })
 })

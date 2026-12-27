@@ -12,6 +12,8 @@ export interface PromptContext {
   readEverywhere?: boolean
   /** 바탕화면·문서처럼 사용자가 이름으로 부르는 폴더들의 실제 경로 (readEverywhere 일 때 알려 준다) */
   knownFolders?: readonly string[]
+  /** 사용자의 홈 폴더 (readEverywhere 일 때, 폴더를 말하지 않은 "찾아줘" 를 여기서부터 찾게 한다) */
+  home?: string
   /** 사용자가 불리고 싶다고 알려 준 이름. 없으면 이름을 부르지 않는다 */
   userName?: string
   /** 켜져 있는 인터넷 도구 (날씨 · 검색 · 메일) */
@@ -57,6 +59,19 @@ const sameList = (a: readonly string[], b: readonly string[]): boolean =>
  * "어디에서 무엇을 할 수 있는가"를 설명하는 대목.
  * 읽기 · 새 파일 만들기 · 정리(옮기기·휴지통)의 범위가 서로 다를 수 있다.
  */
+/**
+ * 파일을 찾는 규칙.
+ * 실측(gemma4:e4b, Mac): 폴더를 말하지 않은 "대학교가 포함된 파일 찾아줘" · "성적증명서 파일 찾아줘" 에 6번 중 6번,
+ * 찾지 않고 "어느 폴더에서 찾을까요?" 하고 되물었다. 어디든 읽을 수 있으면 홈 폴더 전체에서 찾게 한다 (이름만 훑는 일이라 금방 끝난다).
+ */
+function searchRule(context: PromptContext): string {
+  const where =
+    context.readEverywhere && context.home
+      ? `사용자가 폴더를 말하지 않았으면 path 에 홈 폴더(${context.home})를 적어서 그 아래 전체에서 찾아.`
+      : '사용자가 폴더를 말하지 않았으면 위의 다룰 수 있는 폴더에서 찾아.'
+  return `파일이 어디 있는지 모르거나 찾아 달라는 말을 들으면, 어느 폴더인지 되묻지 말고 바로 search_files 로 이름을 찾아. ${where} pattern 에는 이름에 들어 있을 글자만 적어 (예: "대학교가 들어간 파일" → 대학교).`
+}
+
 function describeScopes(context: PromptContext): string {
   const manage = context.allowedDirectories
   const create = context.outputDirectories && context.outputDirectories.length > 0 ? context.outputDirectories : manage
@@ -125,7 +140,7 @@ ${describeScopes(context)}
 - 목록은 도구 결과에 나온 것만, 많아도 20개까지만 말해. 더 있으면 "외 몇 개"라고 줄이고, 같은 목록을 되풀이하지 마.
 - 여러 단계가 필요한 일은 모든 단계가 끝날 때까지 도구를 이어서 호출해. "~하겠습니다" 하고 말만 한 채 멈추면 안 돼. 설명은 다 끝낸 뒤에 한 번만 해.
 - 경로는 항상 ${context.platform === 'win32' ? '드라이브 문자부터 시작하는' : '/ 로 시작하는'} 절대 경로로 써. 경로 구분자는 "${separator}" 야.
-- 파일이 어디 있는지 모르면 search_files 로 이름을 찾아. 내용을 읽을 때는 read_text_file 을 써 (글로 된 파일만 읽을 수 있어).
+- ${searchRule(context)} 내용을 읽을 때는 read_text_file 을 써 (글로 된 파일만 읽을 수 있어).
 - 읽은 파일을 요약하거나 옮겨 적어 새 파일을 만들 때는, 방금 읽은 도구 결과에 실제로 적혀 있는 내용만 써. 숫자·날짜·이름을 바꾸거나 없는 내용을 보태지 마.
 - 폴더를 정리해 달라고 하면 organize_files 를 한 번 호출해. 나누는 기준을 따로 말하지 않았으면 rules 없이 path 만 주면 종류별 폴더로 나뉘어. 기준을 말했을 때만 rules 를 써 (예: "PDF는 보고서 폴더로" → folder "보고서", pattern "*.pdf"). 하나씩 옮기지 마.
 - 파일 하나만 옮기거나 이름을 바꿀 때는 move_file 을 써. write_file · move_file 은 대상 폴더가 없으면 실패하니 create_directory 로 먼저 만들어.

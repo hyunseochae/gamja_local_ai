@@ -132,18 +132,37 @@ function descendFilter(platform: NodeJS.Platform, home: string): (full: string, 
 }
 
 /**
- * "*.pdf" · "보고서*" · "회의"(그 글자가 든 이름) · "pdf"(확장자) → 이름 판별식.
+ * 이름 패턴 → 이름 판별식. 패턴의 글자가 **이름 어디에든** 들어 있으면 맞는 것으로 본다.
+ *  - "회의" · "대학교*" · "*대학교" · "*대학교*" · "대학교.*" → 이름에 그 글자가 든 것 (앞뒤에 무엇이 붙어 있든)
+ *  - "*.pdf" · ".pdf" → 확장자가 pdf 인 것 (이름의 끝에 맞춘다)
+ *  - "보고서*.pdf" → "보고서" 가 들어 있고 .pdf 로 끝나는 것
+ * 별표를 "여기서 시작한다 · 여기서 끝난다" 로 엄격하게 풀지 않는다.
+ * 실측(gemma4:e4b, Mac): "대학교가 포함된 파일 찾아줘" 에 모델이 "대학교*" 로 찾아, 다운로드 폴더에 그런 이름이 14개 있는데
+ * 하나도 찾지 못했다 — 모두 "○○대학교 …" 꼴이라 "대학교" 로 시작하지 않았다. "강원대학교*" 도 앞에 "(붙임)" 이 붙은 이름을 놓쳤다.
+ * 찾기는 읽기만 하는 일이라, 조금 넘치게 찾는 편이 있는 파일을 없다고 하는 것보다 낫다.
+ *
  * 이름은 완성형(NFC)으로 맞춰서 견준다: macOS 에서 만든 파일은 한글 이름이 자모로 풀려(NFD) 있어서
- * 그대로는 "회의" 같은 패턴에 맞지 않는다.
+ * 그대로는 "회의" 같은 패턴에 맞지 않는다. 띄어쓰기도 견주지 않는다 ("강원 대학교" 로 "강원대학교.pdf" 를 찾는다).
  */
 export function nameMatcher(rawPattern: string): (name: string) => boolean {
+  const squeeze = (text: string): string => text.normalize('NFC').replace(/\s+/g, '')
   // "**/*.pdf" 처럼 경로가 붙어 오면 마지막 부분만 이름 패턴으로 쓴다
-  let pattern = rawPattern.normalize('NFC').trim().split(/[\\/]/).pop() ?? ''
-  if (pattern === '' || pattern === '**') pattern = '*'
-  if (!/[*?]/.test(pattern)) pattern = /^\.[a-z0-9]{1,8}$/i.test(pattern) ? `*${pattern}` : `*${pattern}*`
-  const source = pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.')
-  const expression = new RegExp(`^${source}$`, 'i')
-  return (name) => expression.test(name.normalize('NFC'))
+  let pattern = squeeze(rawPattern.split(/[\\/]/).pop() ?? '')
+  // "대학교.*" 의 ".*" 는 "확장자는 무엇이든" 이라는 뜻이다
+  pattern = pattern.replace(/\.\*$/, '')
+  if (pattern.replace(/\*/g, '') === '') return () => true
+  // 확장자만 적은 것(".pdf")은 "*.pdf" 다
+  if (/^\.[a-z0-9]{1,8}$/i.test(pattern)) pattern = `*${pattern}`
+  // 끝이 확장자인 패턴("*.pdf" · "보고서*.pdf")만 이름의 끝에 맞춘다
+  const tail = pattern.slice(Math.max(pattern.lastIndexOf('*'), pattern.lastIndexOf('?')) + 1)
+  const endsWithExtension = /[*?]/.test(pattern) && /^\.[a-z0-9]{1,8}$/i.test(tail)
+  const source = pattern
+    .replace(/^\*+|\*+$/g, '')
+    .replace(/[.+^${}()|[\]\\]/g, '\\$&')
+    .replace(/\*+/g, '.*')
+    .replace(/\?/g, '.')
+  const expression = new RegExp(endsWithExtension ? `${source}$` : source, 'i')
+  return (name) => expression.test(squeeze(name))
 }
 
 export interface SearchOptions {

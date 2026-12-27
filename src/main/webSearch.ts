@@ -110,9 +110,17 @@ function siteOf(url: string): string {
 }
 
 /** 검색하고, 모델이 읽기 좋은 짧은 목록으로 돌려준다. query 는 가드가 다듬은 값이다. */
-export async function webSearch(query: string, provider: SearchProvider, maxResults: number, signal: AbortSignal): Promise<ToolResult> {
+export async function webSearch(
+  query: string,
+  provider: SearchProvider,
+  maxResults: number,
+  signal: AbortSignal,
+  /** 결과에 나온 주소들 (진짜 주소 + 모델에게 보여 준 꼴). 답 속의 링크가 검색 결과에서 온 것인지 가리는 데 쓴다 — links.ts */
+  onHits?: (links: { url: string; shown: string }[]) => void
+): Promise<ToolResult> {
   try {
     const hits = await provider.search(query, maxResults, signal)
+    onHits?.(hits.map((hit) => ({ url: hit.url, shown: readableUrl(hit.url) })))
     if (hits.length === 0) return { text: `"${query}" 의 검색 결과가 없습니다. 다른 낱말로 다시 찾아보세요.`, isError: false }
     const lines = [`"${query}" 검색 결과 ${hits.length}건 (${provider.label})`]
     hits.forEach((hit, index) => {

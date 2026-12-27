@@ -1,10 +1,131 @@
 import { motion } from 'framer-motion'
 import { Check, ShieldQuestionMark, TriangleExclamationPoint } from 'lucide-react'
-import type { ApprovalDetail, ApprovalRequest } from '@shared/types'
+import { useLayoutEffect, useRef, useState } from 'react'
+import type { ApprovalDetail, ApprovalEdits, ApprovalField, ApprovalRequest } from '@shared/types'
 import { TOOL_ICON } from './ToolChip'
 
-function Detail({ detail }: { detail: ApprovalDetail }): React.JSX.Element {
+type Editable = Extract<ApprovalDetail, { kind: 'choice' | 'input' }>
+
+/**
+ * 고르던 것 · 고치던 글 (요청별). 채팅창은 다른 창을 누르면 닫히고, 다시 열면 카드가 새로 그려진다:
+ * 다른 창에서 무언가를 확인하고 돌아왔을 때 고치던 글이 사라지지 않도록 카드 밖에 둔다. 응답하면 지운다.
+ */
+const drafts = new Map<string, ApprovalEdits>()
+
+/** 이 항목이 비어 있어서 승인할 수 없을 때 보여 줄 말 */
+const MISSING: Record<ApprovalField, string> = {
+  from: '어느 계정으로 보낼지 골라 주세요.',
+  subject: '제목을 적어 주세요.',
+  body: '보낼 내용을 적어 주세요.'
+}
+
+/** 지금 값으로는 승인할 수 없는 까닭. 승인할 수 있으면 빈 문자열. (가드도 같은 것을 다시 검사한다) */
+function problemOf(detail: Editable, value: string): string {
+  if (value.trim() === '') return MISSING[detail.field]
+  if (detail.kind === 'input' && value.length > detail.max) return `${detail.label}이 너무 길어요 (${detail.max.toLocaleString('ko-KR')}자까지).`
+  return ''
+}
+
+const EDIT_FIELD =
+  'selectable block w-full min-w-0 rounded-[9px] border border-line bg-white px-2.5 text-[12px] text-ink outline-none placeholder:text-ink-3 focus:border-accent/55 focus:shadow-[0_0_0_3px_var(--accent-soft)]'
+
+/** 고칠 수 있는 글 한 칸. 본문은 내용 길이에 맞춰 늘어나고, 그보다 길면 칸 안에서 스크롤한다 (잘라서 보여 주지 않는다) */
+function EditableText({
+  detail,
+  value,
+  onChange
+}: {
+  detail: Extract<ApprovalDetail, { kind: 'input' }>
+  value: string
+  onChange: (value: string) => void
+}): React.JSX.Element {
+  const area = useRef<HTMLTextAreaElement>(null)
+  useLayoutEffect(() => {
+    const element = area.current
+    if (!element) return
+    element.style.height = 'auto'
+    element.style.height = `${Math.min(element.scrollHeight + 2, 190)}px`
+  }, [value])
+  const edited = value !== detail.value
+
+  return (
+    <label className="block">
+      <span className="mb-1 flex items-baseline justify-between gap-2 text-[11px] text-ink-3">
+        <span>
+          {detail.label}
+          {edited && <span className="ml-1 text-accent-deep">· 고침</span>}
+        </span>
+        <span className="flex items-baseline gap-2">
+          {edited && (
+            <button type="button" onClick={() => onChange(detail.value)} className="border-0 bg-transparent p-0 text-[11px] text-ink-3 underline hover:text-ink">
+              처음 글로
+            </button>
+          )}
+          <span className={value.length > detail.max ? 'text-danger' : ''}>
+            {value.length.toLocaleString('ko-KR')}
+            {detail.multiline ? '자' : `/${detail.max}자`}
+          </span>
+        </span>
+      </span>
+      {detail.multiline ? (
+        <textarea
+          ref={area}
+          value={value}
+          onChange={(event) => onChange(event.target.value)}
+          spellCheck={false}
+          className={`${EDIT_FIELD} thin-scroll resize-none py-2 font-sans leading-[1.55]`}
+        />
+      ) : (
+        <input value={value} onChange={(event) => onChange(event.target.value)} spellCheck={false} className={`${EDIT_FIELD} h-[30px]`} />
+      )}
+    </label>
+  )
+}
+
+/** 승인하기 전에 골라야 하는 값 (보내는 메일 계정). 미리 골라 두지 않는다: 감자가 아니라 사용자가 정한다 */
+function Choice({
+  detail,
+  value,
+  onChange
+}: {
+  detail: Extract<ApprovalDetail, { kind: 'choice' }>
+  value: string
+  onChange: (value: string) => void
+}): React.JSX.Element {
+  return (
+    <div role="radiogroup" aria-label={detail.label}>
+      <div className="mb-1 text-[11px] font-medium text-accent-deep">{detail.label}</div>
+      <div className="space-y-1">
+        {detail.options.map((option) => (
+          <button
+            key={option}
+            type="button"
+            role="radio"
+            aria-checked={value === option}
+            onClick={() => onChange(option)}
+            className={`flex w-full items-center gap-2 rounded-[9px] border px-2 py-[5px] text-left transition-colors ${
+              value === option ? 'border-accent-tint bg-accent-soft' : 'border-line bg-white hover:bg-paper-2'
+            }`}
+          >
+            <span
+              className={`flex h-[13px] w-[13px] shrink-0 items-center justify-center rounded-full border ${value === option ? 'border-accent' : 'border-ink-3'}`}
+            >
+              {value === option && <span className="h-[7px] w-[7px] rounded-full bg-accent" />}
+            </span>
+            <code className="min-w-0 flex-1 break-all font-mono text-[11px] leading-[1.45] text-ink">{option}</code>
+          </button>
+        ))}
+      </div>
+    </div>
+  )
+}
+
+function Detail({ detail, value, onChange }: { detail: ApprovalDetail; value: string; onChange: (value: string) => void }): React.JSX.Element {
   switch (detail.kind) {
+    case 'choice':
+      return <Choice detail={detail} value={value} onChange={onChange} />
+    case 'input':
+      return <EditableText detail={detail} value={value} onChange={onChange} />
     case 'path':
       return (
         <div className="flex items-baseline gap-2">
@@ -66,15 +187,34 @@ function Detail({ detail }: { detail: ApprovalDetail }): React.JSX.Element {
 
 interface ApprovalCardProps {
   request: ApprovalRequest
-  onRespond: (requestId: string, approved: boolean) => void
+  /** edits = 카드에서 고른 것 · 고친 것. Main 의 가드가 다시 검사한 뒤에 그대로 실행된다 */
+  onRespond: (requestId: string, approved: boolean, edits?: ApprovalEdits) => void
 }
 
 /**
  * 도구 실행 승인 카드 (Human-in-the-Loop).
  * 실행될 내용을 미리 보여 주고, [승인]을 누르기 전까지는 아무것도 실행되지 않는다.
+ * 메일은 여기서 제목과 내용을 고칠 수 있고, 계정이 둘 이상이면 어느 계정으로 보낼지 골라야 승인할 수 있다.
  */
 export function ApprovalCard({ request, onRespond }: ApprovalCardProps): React.JSX.Element {
   const Icon = TOOL_ICON[request.kind]
+  const editable = request.details.filter((detail): detail is Editable => detail.kind === 'choice' || detail.kind === 'input')
+  const [edits, setEdits] = useState<ApprovalEdits>(
+    () => drafts.get(request.requestId) ?? Object.fromEntries(editable.map((detail) => [detail.field, detail.value]))
+  )
+  const change = (field: ApprovalField, value: string): void => {
+    setEdits((current) => {
+      const next = { ...current, [field]: value }
+      drafts.set(request.requestId, next)
+      return next
+    })
+  }
+  const problem = editable.map((detail) => problemOf(detail, edits[detail.field] ?? '')).find((text) => text !== '') ?? ''
+  const respond = (approved: boolean): void => {
+    if (approved && problem !== '') return
+    drafts.delete(request.requestId)
+    onRespond(request.requestId, approved, approved && editable.length > 0 ? edits : undefined)
+  }
 
   return (
     <motion.div
@@ -97,21 +237,34 @@ export function ApprovalCard({ request, onRespond }: ApprovalCardProps): React.J
       <div className="space-y-2 px-3 pb-3 pt-2.5">
         <p className="selectable m-0 text-[13.5px] font-semibold leading-snug text-ink">{request.summary}</p>
         {request.details.map((detail, index) => (
-          <Detail key={index} detail={detail} />
+          <Detail
+            key={index}
+            detail={detail}
+            value={detail.kind === 'choice' || detail.kind === 'input' ? (edits[detail.field] ?? '') : ''}
+            onChange={(value) => {
+              if (detail.kind === 'choice' || detail.kind === 'input') change(detail.field, value)
+            }}
+          />
         ))}
+        {problem !== '' && (
+          <p role="status" className="m-0 break-keep text-[11.5px] font-medium leading-snug text-accent-deep">
+            {problem}
+          </p>
+        )}
 
         <div className="flex gap-2 pt-1">
           <button
             type="button"
-            onClick={() => onRespond(request.requestId, false)}
+            onClick={() => respond(false)}
             className="h-[34px] flex-1 rounded-[11px] border border-line bg-white text-[13px] font-medium text-ink-2 transition-colors hover:bg-paper-2 active:bg-paper-3"
           >
             거절
           </button>
           <button
             type="button"
-            onClick={() => onRespond(request.requestId, true)}
-            className="flex h-[34px] flex-[1.5] items-center justify-center gap-1 rounded-[11px] border-0 bg-accent text-[13px] font-semibold text-white shadow-[0_3px_8px_-3px_var(--accent)] transition-colors hover:bg-accent-deep active:scale-[0.98]"
+            onClick={() => respond(true)}
+            disabled={problem !== ''}
+            className="flex h-[34px] flex-[1.5] items-center justify-center gap-1 rounded-[11px] border-0 bg-accent text-[13px] font-semibold text-white shadow-[0_3px_8px_-3px_var(--accent)] transition-colors hover:bg-accent-deep active:scale-[0.98] disabled:bg-paper-3 disabled:text-ink-3 disabled:shadow-none"
           >
             <Check size={15} strokeWidth={2.6} />
             승인

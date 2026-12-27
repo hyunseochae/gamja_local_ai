@@ -2,8 +2,8 @@
 import { ipcMain, screen, type BrowserWindow, type IpcMainEvent, type IpcMainInvokeEvent } from 'electron'
 import { IPC } from '@shared/ipc'
 import { isSeasonOverride } from '@shared/season'
-import { NO_MAIL_ACCOUNT, type MailAccountView, type MailConnectResult } from '@shared/mail'
-import type { Bootstrap, CursorPoint, Health, SeasonOverride, SendResult, UserNameResult } from '@shared/types'
+import type { MailAccountView, MailConnectResult } from '@shared/mail'
+import type { Bootstrap, CursorPoint, Health, OpenLinkResult, SeasonOverride, SendResult, UserNameResult } from '@shared/types'
 import type { Agent } from './agent'
 import type { Guard } from './guard'
 import type { LlmClient } from './llm'
@@ -24,7 +24,9 @@ export interface IpcContext {
   setUserName: (answer: unknown) => UserNameResult
   /** 메일 계정으로 로그인해 보고 저장한다 / 연결을 끊는다 */
   connectMail: (request: unknown) => Promise<MailConnectResult>
-  disconnectMail: () => MailAccountView
+  disconnectMail: (address: unknown) => MailAccountView[]
+  /** 사용자가 답 속의 링크를 눌렀다: 열어도 되는 주소면 기본 브라우저로 연다 */
+  openLink: (href: unknown, confirmed: boolean) => Promise<OpenLinkResult>
   placement: WindowPlacement
   quit: () => void
 }
@@ -139,7 +141,17 @@ export function registerIpc(context: IpcContext): void {
     }
   })
 
-  ipcMain.handle(IPC.mailDisconnect, (event): MailAccountView => (trusted(event) ? context.disconnectMail() : NO_MAIL_ACCOUNT))
+  ipcMain.handle(IPC.mailDisconnect, (event, address: unknown): MailAccountView[] => (trusted(event) ? context.disconnectMail(address) : []))
+
+  // 답 속의 링크: Renderer 는 어디로도 이동하지 못한다. 사용자가 누른 주소를 Main 이 가려서 기본 브라우저로 넘긴다
+  ipcMain.handle(IPC.openLink, async (event, href: unknown, confirmed: unknown): Promise<OpenLinkResult> => {
+    if (!trusted(event)) return { ok: false, error: '허용되지 않은 요청입니다.' }
+    try {
+      return await context.openLink(href, confirmed === true)
+    } catch {
+      return { ok: false, error: '브라우저를 열지 못했어요.' }
+    }
+  })
 
   ipcMain.handle(IPC.send, (event, text: unknown): SendResult => {
     if (!trusted(event)) return { ok: false, error: '허용되지 않은 요청입니다.' }
@@ -162,9 +174,10 @@ export function registerIpc(context: IpcContext): void {
   })
 
   // SPEC §6-5: 사용자의 승인/거절 → 대기 중인 Promise 해제
-  ipcMain.on(IPC.approvalResponse, (event, requestId: unknown, approved: unknown) => {
+  // edits = 승인 카드에서 고른 보내는 계정 · 고친 메일 제목과 본문. 가드가 글자만 골라 다시 판정한다
+  ipcMain.on(IPC.approvalResponse, (event, requestId: unknown, approved: unknown, edits: unknown) => {
     if (!trusted(event) || typeof requestId !== 'string') return
-    guard.respond(requestId, approved === true)
+    guard.respond(requestId, approved === true, edits)
   })
 
   ipcMain.on(IPC.quit, (event) => {

@@ -1,10 +1,11 @@
 /**
  * 다른 프로그램의 창이 화면 어디에 있는지 읽는다 — 감자가 브라우저 창 위에 올라앉을 때 쓴다 (ground.ts).
  *
- * 읽는 것은 창의 자리 · 어느 프로그램의 창인지(실행 파일 이름) · 창의 종류(스타일)뿐이다.
+ * 읽는 것은 창의 자리 · 어느 프로그램의 창인지(실행 파일 이름) · 창의 종류(Windows 는 스타일, macOS 는 층)뿐이다.
  * 창 제목과 창 안의 내용은 읽지 않고, 읽은 것은 감자 자리를 정하는 데만 쓰며 어디에도 적거나 내보내지 않는다.
  *
- * Windows 에서만 된다 (user32 · dwmapi 를 koffi 로 부른다). 다른 OS 에서는 null 을 돌려주고 감자는 바닥에만 선다.
+ * Windows 는 user32 · dwmapi 를, macOS 는 CoreGraphics 의 창 목록(CGWindowList)을 koffi 로 부른다.
+ * 다른 OS 에서는 null 을 돌려주고 감자는 바닥에만 선다.
  * 여기서 부르는 함수는 모두 창에 메시지를 보내지 않는 것들이라, 멈춘 프로그램이 있어도 감자가 따라 멈추지 않는다.
  */
 import { createRequire } from 'node:module'
@@ -18,13 +19,18 @@ export interface DesktopWindows {
   boundsOf(id: string): Rect | null
   /** 창이 아직 열려 있는가 (최소화했어도 참) */
   exists(id: string): boolean
+  /**
+   * 창이 최소화 · 확대될 때 줄어들며 날아가는 모습까지 "자리"로 읽히는 OS 인가 (macOS).
+   * 참이면 감자는 그런 움직임을 따라가지 않고 창이 멈추기를 기다린다 (placement.ts).
+   */
+  readonly animates: boolean
 }
 
 export interface DesktopWindowsOptions {
   platform: NodeJS.Platform
   /** 이 앱의 프로세스 번호 — 감자 자신의 창은 목록에서 뺀다 */
   pid: number
-  /** OS 가 준 화면 좌표(물리 픽셀)를 Electron 의 화면 좌표(DIP)로 바꾼다 */
+  /** OS 가 준 화면 좌표(물리 픽셀)를 Electron 의 화면 좌표(DIP)로 바꾼다. Windows 에서만 부른다 (macOS 는 처음부터 같은 좌표다) */
   toDip: (rect: Rect) => Rect
 }
 
@@ -118,6 +124,7 @@ function createWin32(options: DesktopWindowsOptions): DesktopWindows {
   }
 
   return {
+    animates: false,
     list() {
       const found: DesktopWindow[] = []
       EnumWindows((hwnd: bigint) => {
@@ -154,11 +161,187 @@ function createWin32(options: DesktopWindowsOptions): DesktopWindows {
   }
 }
 
+// ── macOS ────────────────────────────────────────────────
+
+const kCGWindowListOptionOnScreenOnly = 1
+const kCGWindowListExcludeDesktopElements = 16
+const kCFStringEncodingUTF8 = 0x08000100
+const kCFNumberDoubleType = 13
+/** proc_pidpath 가 받는 버퍼 크기 (PROC_PIDPATHINFO_MAXSIZE) */
+const PROC_PIDPATH_SIZE = 4096
+
+/** macOS 의 창 서버가 알려 주는 창 하나. 창 제목(kCGWindowName)은 묻지 않는다 */
+export interface MacWindowInfo {
+  /** 창 번호 (kCGWindowNumber) */
+  number: number
+  pid: number
+  /** 창의 층 (kCGWindowLayer). 보통 창은 0 이고, 떠 있는 패널 · 메뉴 · Dock · 메뉴 막대는 0 이 아니다 */
+  layer: number
+  alpha: number
+  /** 지금 이 데스크탑(Space)에 보이는가. 최소화했거나 다른 데스크탑에 있으면 거짓 */
+  onscreen: boolean
+  bounds: Rect | null
+}
+
+/** 감자가 따져 볼 창인가: 지금 보이는 보통 층의 창 */
+function macVisible(info: MacWindowInfo): info is MacWindowInfo & { bounds: Rect } {
+  return info.onscreen && info.layer === 0 && info.alpha > 0 && info.bounds !== null && info.bounds.width > 0 && info.bounds.height > 0
+}
+
+const roundRect = (rect: Rect): Rect => ({
+  x: Math.round(rect.x),
+  y: Math.round(rect.y),
+  width: Math.round(rect.width),
+  height: Math.round(rect.height)
+})
+
+/**
+ * macOS 의 창 목록(앞에 있는 것부터)에서 감자가 따져 볼 창만 고른다.
+ * 보통 층(0)의 창만 남긴다 — 메뉴 막대 · Dock · 메뉴 · 떠 있는 패널 · 화면을 덮는 투명 오버레이는 다른 층에 있다.
+ * (감자 자신도 떠 있는 패널이라, 다른 감자가 떠 있어도 여기에 끼지 않는다.)
+ * macOS 는 창에 제목 줄이 있는지 · 어느 창에 딸렸는지 알려 주지 않아서, 남은 창은 모두 테두리가 있는 독립된 창으로 친다.
+ */
+export function macDesktopWindows(infos: readonly MacWindowInfo[], ownPid: number, appOf: (pid: number) => string): DesktopWindow[] {
+  const found: DesktopWindow[] = []
+  for (const info of infos) {
+    if (info.pid === ownPid || info.pid <= 0 || !macVisible(info)) continue
+    found.push({ id: `${info.number}:${info.pid}`, app: appOf(info.pid), bounds: roundRect(info.bounds), framed: true, owned: false })
+  }
+  return found
+}
+
+function createDarwin(options: DesktopWindowsOptions): DesktopWindows {
+  const koffi = createRequire(import.meta.url)('koffi') as typeof import('koffi')
+  const cg = koffi.load('/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics')
+  const cf = koffi.load('/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation')
+  const libproc = koffi.load('/usr/lib/libproc.dylib')
+
+  const CGRect = koffi.struct({ x: 'double', y: 'double', width: 'double', height: 'double' })
+  const CGWindowListCopyWindowInfo = cg.func('CGWindowListCopyWindowInfo', 'void *', ['uint32_t', 'uint32_t'])
+  const CGWindowListCreateDescriptionFromArray = cg.func('CGWindowListCreateDescriptionFromArray', 'void *', ['void *'])
+  const CGRectMakeWithDictionaryRepresentation = cg.func('CGRectMakeWithDictionaryRepresentation', 'bool', ['void *', koffi.out(koffi.pointer(CGRect))])
+  const CFArrayCreate = cf.func('CFArrayCreate', 'void *', ['void *', 'void *', 'long', 'void *'])
+  const CFArrayGetCount = cf.func('CFArrayGetCount', 'long', ['void *'])
+  const CFArrayGetValueAtIndex = cf.func('CFArrayGetValueAtIndex', 'void *', ['void *', 'long'])
+  const CFDictionaryGetValue = cf.func('CFDictionaryGetValue', 'void *', ['void *', 'void *'])
+  const CFNumberGetValue = cf.func('CFNumberGetValue', 'bool', ['void *', 'long', koffi.out(koffi.pointer('double'))])
+  const CFBooleanGetValue = cf.func('CFBooleanGetValue', 'bool', ['void *'])
+  const CFStringCreateWithCString = cf.func('CFStringCreateWithCString', 'void *', ['void *', 'str', 'uint32_t'])
+  const CFRelease = cf.func('CFRelease', 'void', ['void *'])
+  const proc_pidpath = libproc.func('proc_pidpath', 'int', ['int', 'void *', 'uint32_t'])
+
+  // 창 정보 사전에서 꺼낼 항목의 이름. 앱이 켜져 있는 동안 계속 쓰므로 놓아주지 않는다.
+  // 창 제목(kCGWindowName)은 여기에 없다 — 읽지 않는다.
+  const key = (name: string): unknown => {
+    const value = CFStringCreateWithCString(null, name, kCFStringEncodingUTF8)
+    if (!value) throw new Error(`CFString 을 만들지 못했습니다: ${name}`)
+    return value
+  }
+  const KEY = {
+    number: key('kCGWindowNumber'),
+    pid: key('kCGWindowOwnerPID'),
+    layer: key('kCGWindowLayer'),
+    alpha: key('kCGWindowAlpha'),
+    onscreen: key('kCGWindowIsOnscreen'),
+    bounds: key('kCGWindowBounds')
+  }
+
+  const numberOf = (dict: unknown, name: unknown): number | null => {
+    const value = CFDictionaryGetValue(dict, name)
+    if (!value) return null
+    const out: [number] = [0]
+    return CFNumberGetValue(value, kCFNumberDoubleType, out) ? out[0] : null
+  }
+
+  /** 창 정보의 배열을 읽는다. 받은 배열은 여기서 다 읽고 바로 놓아준다 */
+  const read = (array: unknown): MacWindowInfo[] => {
+    if (!array) return []
+    try {
+      const infos: MacWindowInfo[] = []
+      const count = CFArrayGetCount(array)
+      for (let index = 0; index < count; index++) {
+        const dict = CFArrayGetValueAtIndex(array, index)
+        if (!dict) continue
+        const number = numberOf(dict, KEY.number)
+        const pid = numberOf(dict, KEY.pid)
+        if (number === null || pid === null) continue
+        const onscreen = CFDictionaryGetValue(dict, KEY.onscreen)
+        const boundsDict = CFDictionaryGetValue(dict, KEY.bounds)
+        const rect = { x: 0, y: 0, width: 0, height: 0 }
+        infos.push({
+          number,
+          pid,
+          layer: numberOf(dict, KEY.layer) ?? 0,
+          alpha: numberOf(dict, KEY.alpha) ?? 1,
+          onscreen: onscreen ? Boolean(CFBooleanGetValue(onscreen)) : false,
+          bounds: boundsDict && CGRectMakeWithDictionaryRepresentation(boundsDict, rect) ? rect : null
+        })
+      }
+      return infos
+    } finally {
+      CFRelease(array)
+    }
+  }
+
+  const image = Buffer.alloc(PROC_PIDPATH_SIZE)
+  const names = new Map<number, { app: string; at: number }>()
+  const appOf = (pid: number): string => {
+    const now = Date.now()
+    const known = names.get(pid)
+    if (known && now - known.at < APP_NAME_TTL_MS) return known.app
+    const length = proc_pidpath(pid, image, image.length)
+    const app = length > 0 ? appName(image.toString('utf8', 0, length)) : ''
+    if (names.size > 512) names.clear()
+    names.set(pid, { app, at: now })
+    return app
+  }
+
+  /**
+   * 창 번호 하나로 그 창을 묻는다. 최소화했거나 숨긴 창도 나온다(onscreen 이 거짓) — 닫힌 창만 나오지 않는다.
+   * (화면에 보이는 창만 주는 목록으로 물으면 최소화한 창이 닫힌 것처럼 보여, 되돌렸을 때 감자가 다시 올라가지 못한다.)
+   * 창 번호는 로그인해 있는 동안 다시 쓰이지 않지만, Windows 쪽과 같이 프로세스 번호를 함께 적어 두고 견준다.
+   */
+  const numbers = Buffer.alloc(8)
+  const find = (id: string): MacWindowInfo | null => {
+    const match = /^(\d+):(\d+)$/.exec(id)
+    if (!match) return null
+    const number = Number(match[1])
+    if (!Number.isSafeInteger(number) || number <= 0 || number > 0xffffffff) return null
+    // 값이 창 번호 하나인 배열 (CFNumber 가 아니라 번호 그 자체를 담는다. 그래서 놓아줄 때 따로 할 일이 없다)
+    numbers.writeBigUInt64LE(BigInt(number))
+    const wanted = CFArrayCreate(null, numbers, 1, null)
+    if (!wanted) return null
+    let infos: MacWindowInfo[]
+    try {
+      infos = read(CGWindowListCreateDescriptionFromArray(wanted))
+    } finally {
+      CFRelease(wanted)
+    }
+    const info = infos.find((one) => one.number === number)
+    return info && info.pid === Number(match[2]) ? info : null
+  }
+
+  return {
+    animates: true,
+    list() {
+      const array = CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, 0)
+      return macDesktopWindows(read(array), options.pid, appOf)
+    },
+    boundsOf(id) {
+      const info = find(id)
+      return info && macVisible(info) ? roundRect(info.bounds) : null
+    },
+    exists(id) {
+      return find(id) !== null
+    }
+  }
+}
+
 /** 이 OS 에서 다른 창의 자리를 읽을 수 있으면 그 도구를, 아니면 null 을 돌려준다. */
 export function createDesktopWindows(options: DesktopWindowsOptions): DesktopWindows | null {
-  if (options.platform !== 'win32') return null
+  if (options.platform !== 'win32' && options.platform !== 'darwin') return null
   try {
-    return createWin32(options)
+    return options.platform === 'win32' ? createWin32(options) : createDarwin(options)
   } catch (error) {
     console.warn('[desktop] 다른 창의 자리를 읽을 수 없어 감자는 바닥에만 있습니다:', error instanceof Error ? error.message : error)
     return null

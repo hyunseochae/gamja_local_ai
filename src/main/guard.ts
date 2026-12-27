@@ -18,6 +18,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { isEmailAddress, MAIL_BODY_MAX, MAIL_MAX_RECIPIENTS, MAIL_SUBJECT_MAX } from '@shared/mail'
 import { deviceName } from '@shared/platform'
+import type { ApprovalEdits } from '@shared/types'
 import { parseForecastDays } from './weather'
 import { SEARCH_QUERY_MAX } from './webSearch'
 
@@ -58,8 +59,8 @@ export interface InternetPolicy {
   defaultPlace: string
   search: boolean
   email: boolean
-  /** 연결된 메일 계정의 보내는 주소. 연결되지 않았으면 null */
-  mailSender: () => string | null
+  /** 연결된 메일 계정들의 보내는 주소. 하나도 없으면 빈 목록. 둘 이상이면 승인 카드에서 사용자가 고른다 */
+  mailSenders: () => string[]
   /** 비어 있지 않으면 여기 적힌 주소·도메인("@example.com")에게만 보낼 수 있다. 소문자 */
   allowedRecipients: string[]
 }
@@ -78,8 +79,13 @@ export interface ToolTraits {
   destructive: boolean
 }
 
+/** 승인 카드에서 사용자가 고를 수 있는 것 (메일: 보내는 계정들) */
+export interface ApprovalOptions {
+  senders: string[]
+}
+
 export type GuardDecision =
-  | { action: 'allow' | 'ask'; args: Record<string, unknown> }
+  | { action: 'allow' | 'ask'; args: Record<string, unknown>; options?: ApprovalOptions }
   | { action: 'block'; reason: string }
 
 /** 설정과 무관하게 항상 승인을 거치는 도구 */
@@ -862,13 +868,18 @@ function evaluateSearch(call: ToolCall, policy: GuardPolicy): GuardDecision {
  * 메일은 이 PC 의 내용을 밖으로 내보내는 일이므로 설정과 무관하게 언제나 사용자의 승인을 받는다.
  * 모델이 덧붙인 다른 인자(참조·첨부 등)는 여기서 버려지므로, 승인 카드에 보이는 것이 보내지는 것의 전부다.
  */
-function evaluateEmail(call: ToolCall, policy: GuardPolicy): GuardDecision {
+/**
+ * @param chosen 승인 카드에서 사용자가 고른(또는 카드에 보였던) 보내는 주소. 승인 뒤에 다시 판정할 때만 준다.
+ *   주지 않으면: 계정이 하나면 그 계정, 둘 이상이면 비워 둔다 — 모델이 고르지 않고 사용자가 카드에서 고른다.
+ */
+function evaluateEmail(call: ToolCall, policy: GuardPolicy, chosen?: string): GuardDecision {
   const internet = policy.internet
   if (!internet?.email) return { action: 'block', reason: '메일 도구가 설정에서 꺼져 있습니다' }
-  const from = internet.mailSender()
-  if (!isEmailAddress(from)) {
+  const senders = internet.mailSenders().filter((address) => isEmailAddress(address))
+  if (senders.length === 0) {
     return { action: 'block', reason: '메일 계정이 아직 연결되어 있지 않습니다. 감자를 우클릭해 "메일 계정 연결"에서 먼저 연결해야 합니다' }
   }
+  const from = chosen === undefined ? (senders.length === 1 ? senders[0] : '') : senders.includes(chosen) ? chosen : ''
 
   const rawTo = firstArgument(call.args, ['to', 'recipient', 'recipients', 'email', 'address'])
   const pieces = Array.isArray(rawTo) ? rawTo.map((item) => (typeof item === 'string' ? item : '')) : typeof rawTo === 'string' ? rawTo.split(/[,;\s]+/) : []
@@ -904,7 +915,27 @@ function evaluateEmail(call: ToolCall, policy: GuardPolicy): GuardDecision {
   if (body.trim() === '') return { action: 'block', reason: '메일 본문(body)이 비어 있습니다' }
   if (body.length > MAIL_BODY_MAX) return { action: 'block', reason: `메일 본문이 너무 깁니다 (${MAIL_BODY_MAX.toLocaleString('ko-KR')}자까지)` }
 
-  return { action: 'ask', args: { from, to, subject, body } }
+  return { action: 'ask', args: { from, to, subject, body }, options: { senders } }
+}
+
+/**
+ * 승인 카드에서 사용자가 고른 계정 · 고친 제목과 본문으로 메일을 다시 판정한다.
+ * 받는 사람은 카드에 보였던 그대로다(고칠 수 없다). 실제로 나가는 것은 이 판정을 통과한 인자뿐이다.
+ */
+function reviseEmail(shown: Record<string, unknown>, edits: ApprovalEdits | undefined, policy: GuardPolicy): GuardDecision {
+  const pick = (edited: unknown, original: unknown): unknown => (typeof edited === 'string' ? edited : original)
+  const chosen = pick(edits?.from, shown.from)
+  if (typeof chosen !== 'string' || chosen === '') return { action: 'block', reason: '어느 메일 계정으로 보낼지 고르지 않았습니다' }
+  const decision = evaluateEmail(
+    { name: 'send_email', args: { to: shown.to, subject: pick(edits?.subject, shown.subject), body: pick(edits?.body, shown.body) } },
+    policy,
+    chosen
+  )
+  // 연결된 계정이 아닌 주소로는 보내지 않는다 (카드가 떠 있는 동안 그 계정의 연결을 끊었을 수 있다)
+  if (decision.action !== 'block' && decision.args.from === '') {
+    return { action: 'block', reason: '고른 메일 계정이 지금은 연결되어 있지 않습니다. 다시 요청해 주세요' }
+  }
+  return decision
 }
 
 /** 도구 호출 한 건을 정책에 비춰 판정한다. 순수 함수(파일시스템 조회 외 부작용 없음). */
@@ -949,13 +980,29 @@ export type Authorization =
 
 export interface AuthorizeHooks {
   signal?: AbortSignal
-  /** 승인이 필요할 때 호출된다. 여기서 Renderer 로 승인 카드를 띄운다. */
-  onApprovalNeeded: (requestId: string, args: Record<string, unknown>) => void
+  /** 승인이 필요할 때 호출된다. 여기서 Renderer 로 승인 카드를 띄운다. options = 카드에서 사용자가 고를 수 있는 것 */
+  onApprovalNeeded: (requestId: string, args: Record<string, unknown>, options?: ApprovalOptions) => void
+}
+
+interface ApprovalAnswer {
+  approved: boolean
+  edits?: ApprovalEdits
+}
+
+/** Renderer 에서 온 값에서 글자로 된 항목만 고른다 (그 밖의 것은 버린다) */
+function readEdits(input: unknown): ApprovalEdits | undefined {
+  if (input === null || typeof input !== 'object' || Array.isArray(input)) return undefined
+  const edits: ApprovalEdits = {}
+  for (const field of ['from', 'subject', 'body'] as const) {
+    const value = (input as Record<string, unknown>)[field]
+    if (typeof value === 'string') edits[field] = value
+  }
+  return edits
 }
 
 export class Guard {
   private readonly tickets = new WeakSet<GuardTicket>()
-  private readonly pending = new Map<string, (approved: boolean) => void>()
+  private readonly pending = new Map<string, (answer: ApprovalAnswer) => void>()
 
   constructor(
     private readonly policy: GuardPolicy,
@@ -993,32 +1040,39 @@ export class Guard {
     if (decision.action === 'block') return { status: 'blocked', reason: decision.reason }
 
     let approval: GuardTicket['approval'] = 'auto'
+    let args = decision.args
     if (decision.action === 'ask') {
-      const approved = await this.waitForApproval(decision.args, hooks)
-      if (!approved) return { status: 'denied', args: decision.args }
+      const answer = await this.waitForApproval(decision.args, hooks, decision.options)
+      if (!answer.approved) return { status: 'denied', args: decision.args }
       approval = 'user'
+      if (call.name === 'send_email') {
+        // 사용자가 카드에서 고른 계정 · 고친 글을 다시 판정한다. 통과한 인자만 티켓에 담긴다
+        const revised = reviseEmail(decision.args, answer.edits, this.policy)
+        if (revised.action === 'block') return { status: 'blocked', reason: revised.reason }
+        args = revised.args
+      }
     }
 
-    const ticket: GuardTicket = Object.freeze({ tool: call.name, args: Object.freeze({ ...decision.args }), approval })
+    const ticket: GuardTicket = Object.freeze({ tool: call.name, args: Object.freeze({ ...args }), approval })
     this.tickets.add(ticket)
     return { status: 'allowed', ticket }
   }
 
-  private waitForApproval(args: Record<string, unknown>, hooks: AuthorizeHooks): Promise<boolean> {
-    if (hooks.signal?.aborted) return Promise.resolve(false)
+  private waitForApproval(args: Record<string, unknown>, hooks: AuthorizeHooks, options?: ApprovalOptions): Promise<ApprovalAnswer> {
+    if (hooks.signal?.aborted) return Promise.resolve({ approved: false })
     const requestId = randomUUID()
-    return new Promise<boolean>((resolve) => {
+    return new Promise<ApprovalAnswer>((resolve) => {
       const onAbort = (): void => {
         this.pending.delete(requestId)
-        resolve(false)
+        resolve({ approved: false })
       }
       hooks.signal?.addEventListener('abort', onAbort, { once: true })
-      this.pending.set(requestId, (approved) => {
+      this.pending.set(requestId, (answer) => {
         hooks.signal?.removeEventListener('abort', onAbort)
-        resolve(approved)
+        resolve(answer)
       })
       try {
-        hooks.onApprovalNeeded(requestId, args)
+        hooks.onApprovalNeeded(requestId, args, options)
       } catch {
         // 승인 카드를 띄울 수 없으면 승인도 받을 수 없다 → 거절로 처리
         this.respond(requestId, false)
@@ -1026,12 +1080,15 @@ export class Guard {
     })
   }
 
-  /** 사용자의 응답을 전달한다. 모르는 요청이거나 이미 처리된 요청이면 false. */
-  respond(requestId: string, approved: boolean): boolean {
+  /**
+   * 사용자의 응답을 전달한다. 모르는 요청이거나 이미 처리된 요청이면 false.
+   * @param edits 승인 카드에서 고른 것 · 고친 것 (메일). 그대로 쓰지 않고 authorize 가 다시 판정한다.
+   */
+  respond(requestId: string, approved: boolean, edits?: unknown): boolean {
     const resolve = this.pending.get(requestId)
     if (!resolve) return false
     this.pending.delete(requestId)
-    resolve(approved === true)
+    resolve(approved === true ? { approved: true, edits: readEdits(edits) } : { approved: false })
     return true
   }
 

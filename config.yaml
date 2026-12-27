@@ -5,7 +5,7 @@ ui:
   seasonOverride: "auto" # "auto" | "spring" | "summer" | "autumn" | "winter"
   potatoScale: 0.75 # 감자 크기 배율 (0.4 ~ 1.5, 1 = 폭 140px). 감자 우클릭 메뉴의 슬라이더로도 바꿀 수 있어요
   potatoPosition: "auto" # 감자 자리. "auto" = 화면 오른쪽 아래. 감자를 끌어다 놓으면 바닥이나 브라우저 창 위에 내려앉고 [x, y] 로 저장돼요
-  perchApps: ["chrome", "msedge", "whale", "firefox", "brave", "opera", "vivaldi", "arc"] # 감자가 올라앉을 수 있는 창 (프로그램 실행 파일 이름). [] 로 비우면 바닥에만 있어요
+  perchApps: ["chrome", "msedge", "whale", "firefox", "brave", "opera", "vivaldi", "arc", "safari"] # 감자가 올라앉을 수 있는 창 (프로그램 이름. Windows 는 실행 파일 이름, Mac 은 앱 이름). [] 로 비우면 바닥에만 있어요
   userName: "" # 감자가 부르는 이름. 비워 두면 채팅을 처음 열 때 감자가 물어보고 여기에 저장해요 (감자 메뉴의 "부르는 이름 바꾸기"로도 바꿀 수 있어요)
 
 llm:
@@ -13,7 +13,7 @@ llm:
   # Tool Calling 지원 모델. 그래픽 메모리(VRAM)에 전부 올라가는 크기를 고르세요.
   # - qwen2.5:7b  (4.7GB): VRAM 8GB 에서 100% GPU, 초당 약 45토큰
   # - qwen2.5:14b (9.0GB): VRAM 12GB 이상 권장. 8GB 에서는 절반이 CPU 로 돌아 초당 약 6토큰
-  # - Apple Silicon Mac: 메모리 16GB(M2)에서 qwen2.5:7b 가 100% GPU, 초당 약 19토큰
+  # - Apple Silicon Mac(M2, 메모리 16GB): 둘 다 100% GPU. qwen2.5:7b 는 초당 13~16토큰, gemma4:e4b-it-qat 는 초당 18~21토큰
   # - gemma4:e4b-it-qat (6.1GB): VRAM 8GB 에서 100% GPU, 초당 약 60토큰. 아래 think: false 와 함께 쓰세요
   # 컴퓨터마다 다른 모델을 쓰려면 이 파일 옆에 config.local.yaml 을 만들어 llm 항목만 적으세요 (저장소에 올라가지 않습니다).
   model: "qwen2.5:7b"

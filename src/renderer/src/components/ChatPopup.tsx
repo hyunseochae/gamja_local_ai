@@ -338,9 +338,10 @@ interface ChatPopupProps {
   onCancelRename: () => void
   /** 메일 계정 연결 칸을 보여 주는 중인가 */
   mailSetup: boolean
-  /** 지금 연결된 메일 계정 */
-  mail: MailAccountView
-  onMailDone: (account: MailAccountView) => void
+  /** 지금 연결된 메일 계정들 */
+  mail: MailAccountView[]
+  /** keepOpen 이면 입력 칸을 닫지 않는다 */
+  onMailDone: (accounts: MailAccountView[], keepOpen?: boolean) => void
   onMailCancel: () => void
   health: Health | null
   checkingHealth: boolean
@@ -448,9 +449,9 @@ export function ChatPopup({
   const online = [bootstrap?.internet.weather && '날씨', bootstrap?.internet.search && '검색', bootstrap?.internet.email && '메일'].filter(Boolean)
   const mailForm = mailSetup && !nameAsk && (
     <MailSetup
-      account={mail}
-      onDone={(account, message) => {
-        onMailDone(account)
+      accounts={mail}
+      onDone={(accounts, message, keepOpen) => {
+        onMailDone(accounts, keepOpen)
         notify(message)
       }}
       onCancel={onMailCancel}

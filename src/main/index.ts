@@ -15,11 +15,12 @@ import {
   type AgentEvent,
   type ApprovalRequest,
   type Season,
+  type OpenLinkResult,
   type SeasonOverride,
   type UiCommand,
   type UserNameResult
 } from '@shared/types'
-import { extractUserName, USER_NAME_MAX, userNameLength } from '@shared/userName'
+import { callName, extractUserName, USER_NAME_MAX, userNameLength } from '@shared/userName'
 import autumnIcon from '../../resources/tray/autumn.png?asset'
 import springIcon from '../../resources/tray/spring.png?asset'
 import summerIcon from '../../resources/tray/summer.png?asset'
@@ -31,6 +32,7 @@ import { createDesktopWindows } from './desktopWindows'
 import { Guard, isInside } from './guard'
 import { createHttp } from './internet'
 import { registerIpc } from './ipc'
+import { LinkBook } from './links'
 import { OllamaClient } from './llm'
 import { MailAccountStore } from './mail'
 import { McpManager } from './mcpManager'
@@ -110,7 +112,10 @@ function createWindow(): BrowserWindow {
     // macOS: 패널은 앱을 앞으로 끌어내지 않고 키 입력만 받는다. 그래서 채팅을 닫으면 쓰던 앱이 곧바로 입력을 이어받고
     // (Windows 의 blur 와 같은 결과), 전체 화면으로 쓰는 앱 위에도 뜬다.
     // acceptFirstMouse 가 없으면 다른 앱을 쓰다가 누른 첫 클릭은 창을 깨우는 데만 쓰여, 감자를 두 번 눌러야 뽑힌다.
-    ...(isMac ? { type: 'panel', acceptFirstMouse: true } : {}),
+    // enableLargerThanScreen 이 없으면 macOS 가 창의 위쪽 끝을 메뉴 막대 아래로 끌어내린다. 감자를 끄는 동안 창은
+    // 높이를 그대로 둔 채 따라다녀서(placement.ts) 위쪽이 화면 밖으로 나가는데, 그게 막히면 감자를 화면 위쪽
+    // (브라우저 창의 위쪽 테두리)까지 끌어 올릴 수 없다. 테두리 없는 창에 이 옵션을 주면 창이 말한 자리에 그대로 놓인다.
+    ...(isMac ? { type: 'panel', acceptFirstMouse: true, enableLargerThanScreen: true } : {}),
     webPreferences: {
       preload: path.join(__dirname, '../preload/index.js'),
       // Electron 보안 원칙 (CLAUDE.md §3-1)
@@ -201,6 +206,8 @@ function start(): void {
   // 어떤 프로그램의 요청인지 숨기지 않고 밝힌다 (공개 서비스들의 사용 규칙)
   const http = createHttp({ userAgent: `PotatoDesk/${app.getVersion()} (local desktop assistant)` })
   const searchProvider = SEARCH_PROVIDERS[config.internet.search.provider](http, config.internet.search.region)
+  // 검색 결과에 나온 주소들. 답 속의 링크를 눌렀을 때 바로 열어도 되는 주소인지 가리는 데 쓴다
+  const links = new LinkBook()
   // 메일 계정은 사용자 데이터 폴더에, 비밀번호는 운영체제의 보관소로 암호화해서 둔다 (config.yaml 에는 적지 않는다)
   const mail = new MailAccountStore(
     path.join(app.getPath('userData'), 'mail-account.json'),
@@ -228,7 +235,7 @@ function start(): void {
       internet: {
         ...internet,
         defaultPlace: config.internet.weather.defaultPlace,
-        mailSender: () => mail.sender(),
+        mailSenders: () => mail.senders(),
         allowedRecipients: config.internet.email.allowedRecipients
       }
     },
@@ -253,7 +260,7 @@ function start(): void {
       trash: (target) => shell.trashItem(target),
       internet: {
         weather: internet.weather ? (place, days, signal) => getWeather(place, days, http, signal) : undefined,
-        search: internet.search ? (query, signal) => webSearch(query, searchProvider, config.internet.search.maxResults, signal) : undefined,
+        search: internet.search ? (query, signal) => webSearch(query, searchProvider, config.internet.search.maxResults, signal, (hits) => links.remember(hits)) : undefined,
         email: internet.email ? (message, signal) => mail.send(message, signal) : undefined
       }
     })
@@ -298,6 +305,7 @@ function start(): void {
         outputDirectories,
         readEverywhere,
         knownFolders,
+        home,
         userName,
         internet,
         platform: process.platform,
@@ -306,7 +314,13 @@ function start(): void {
     maxToolIterations: config.llm.maxToolIterations,
     // 한국어·영어가 섞인 글은 토큰당 대략 2~3자. 절반은 도구 목록과 응답 몫으로 남긴다.
     historyCharBudget: Math.round(config.llm.numCtx * 1.25),
-    home
+    home,
+    // 어디든 읽을 수 있을 때만: 폴더를 말하지 않은 파일 찾기는 홈 폴더 아래 전체에서 한다
+    searchRoot: readEverywhere ? home : undefined,
+    // 보내 달라고 한 메일이 나가지 않았을 때, 계정이 없어서인지 가려 알려 주는 데 쓴다
+    mailAccounts: () => mail.senders(),
+    // 메일 글에 사용자를 부르는 호칭이 들어가는 것을 가려내는 데 쓴다
+    callName: () => callName(userName)
   })
 
   // 감자의 크기와 자리 (감자를 끌어서 옮기거나 메뉴에서 크기를 바꾸면 config.yaml 에 저장된다)
@@ -318,6 +332,7 @@ function start(): void {
     desktop: createDesktopWindows({
       platform: process.platform,
       pid: process.pid,
+      // Windows 에서만 불린다 (screenToDipRect 는 Windows 에만 있다). macOS 의 창 좌표는 처음부터 Electron 과 같다.
       toDip: (rect) => screen.screenToDipRect(null, rect)
     }),
     perchApps: config.ui.perchApps,
@@ -408,7 +423,7 @@ function start(): void {
         },
         { label: '감자를 원래 자리로', enabled: placement.state.moved, click: () => placement.resetPosition() },
         { label: '부르는 이름 바꾸기', click: askName },
-        { label: mail.view().connected ? '메일 계정 바꾸기' : '메일 계정 연결', visible: internet.email, click: setupMail },
+        { label: mail.view().length > 0 ? '메일 계정 관리' : '메일 계정 연결', visible: internet.email, click: setupMail },
         { type: 'separator' },
         { label: '설정 파일 열기', enabled: loaded.path !== null, click: () => loaded.path && void shell.openPath(loaded.path) },
         { label: '감사 로그 폴더 열기', click: () => (fs.mkdirSync(logDir, { recursive: true }), void shell.openPath(logDir)) },
@@ -416,6 +431,25 @@ function start(): void {
         { label: 'PotatoDesk 종료', click: quit }
       ])
     )
+  }
+
+  /**
+   * 사용자가 답 속의 링크를 눌렀다 → 기본 브라우저로 연다.
+   * 검색 결과에 있던 주소와 사용자가 적은 주소는 바로, 그 밖의 주소는 화면에서 확인을 받은 뒤에(confirmed) 연다.
+   */
+  const openLink = async (href: unknown, confirmed: boolean): Promise<OpenLinkResult> => {
+    const verdict = links.resolve(href, agent.userMessages())
+    if (verdict.kind === 'refuse') return { ok: false, error: verdict.reason }
+    if (verdict.kind === 'confirm' && !confirmed) return { ok: false, confirm: { url: verdict.url, host: verdict.host } }
+    const entry = { tool: 'open_link', args: { url: verdict.url }, decision: verdict.kind === 'open' ? 'auto' : 'approved' } as const
+    try {
+      await shell.openExternal(verdict.url)
+      audit.record({ ...entry, outcome: 'ok' })
+      return { ok: true }
+    } catch {
+      audit.record({ ...entry, outcome: 'error' })
+      return { ok: false, error: '브라우저를 열지 못했어요.' }
+    }
   }
 
   registerIpc({
@@ -447,11 +481,12 @@ function start(): void {
       refreshTray()
       return result
     },
-    disconnectMail: () => {
-      const view = mail.disconnect()
+    disconnectMail: (address) => {
+      const view = mail.disconnect(address)
       refreshTray()
       return view
     },
+    openLink,
     placement,
     quit
   })

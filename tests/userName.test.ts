@@ -86,4 +86,13 @@ describe('시스템 프롬프트의 말투', () => {
     expect(buildSystemPrompt(context)).not.toContain('사용자의 이름은')
     expect(buildSystemPrompt({ ...context, userName: '' })).not.toContain('사용자의 이름은')
   })
+
+  it('폴더를 말하지 않은 파일 찾기는, 어디든 읽을 수 있을 때만 홈 폴더 전체에서 하라고 일러 둔다', () => {
+    const everywhere = buildSystemPrompt({ ...context, readEverywhere: true, home: '/Users/me' })
+    expect(everywhere).toContain('되묻지 말고 바로 search_files 로 이름을 찾아')
+    expect(everywhere).toContain('path 에 홈 폴더(/Users/me)를 적어서')
+    // 허용 폴더만 읽는 설정에서는 홈 폴더를 말하지 않는다 (가드가 막을 곳을 찾으라고 하게 된다)
+    expect(buildSystemPrompt({ ...context, home: '/Users/me' })).not.toContain('홈 폴더(/Users/me)')
+    expect(buildSystemPrompt({ ...context, readEverywhere: true })).not.toContain('홈 폴더(')
+  })
 })

@@ -195,8 +195,14 @@ describe('인터넷 검색 (web_search)', () => {
 
   it('검색어만 정해진 곳으로 보내고, 모델이 읽을 짧은 목록으로 돌려준다', async () => {
     const http = fakeHttp({ [INTERNET_HOSTS.search]: { status: 200, text: PAGE } })
-    const found = await webSearch('감자', duckDuckGo(http), 5, never)
+    const links: { url: string; shown: string }[] = []
+    const found = await webSearch('감자', duckDuckGo(http), 5, never, (hits) => links.push(...hits))
     expect(found.isError).toBe(false)
+    // 답 속의 링크를 가리는 데 쓸 진짜 주소와, 모델에게 보여 준 꼴을 함께 알려 준다 (links.ts)
+    expect(links).toEqual([
+      { url: 'https://namu.wiki/w/%EA%B0%90%EC%9E%90', shown: 'https://namu.wiki/w/감자' },
+      { url: 'https://example.org/potato?a=1&b=2', shown: 'https://example.org/potato?a=1&b=2' }
+    ])
     expect(found.text.split('\n')).toEqual([
       '"감자" 검색 결과 2건 (DuckDuckGo)',
       '1. 감자 - 나무위키 — namu.wiki',

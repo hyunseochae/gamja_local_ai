@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useReducer } from 'react'
-import type { AgentEvent, ApprovalRequest, ToolKind, ToolStatus } from '@shared/types'
+import type { AgentEvent, ApprovalEdits, ApprovalRequest, ToolKind, ToolStatus } from '@shared/types'
 
 export type ChatItem =
   | { kind: 'user'; id: string; text: string }
@@ -160,7 +160,7 @@ export interface AgentController {
   notify: (text: string) => void
   abort: () => void
   reset: () => void
-  respond: (requestId: string, approved: boolean) => void
+  respond: (requestId: string, approved: boolean, edits?: ApprovalEdits) => void
 }
 
 export function useAgent(): AgentController {
@@ -196,9 +196,9 @@ export function useAgent(): AgentController {
     dispatch({ type: 'reset' })
   }, [])
 
-  const respond = useCallback((requestId: string, approved: boolean) => {
+  const respond = useCallback((requestId: string, approved: boolean, edits?: ApprovalEdits) => {
     dispatch({ type: 'decide', requestId, approved })
-    window.potato.respondApproval(requestId, approved)
+    window.potato.respondApproval(requestId, approved, edits)
   }, [])
 
   const pendingApprovals = state.items.filter(
