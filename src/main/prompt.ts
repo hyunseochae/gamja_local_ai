@@ -18,6 +18,8 @@ export interface PromptContext {
   userName?: string
   /** 켜져 있는 인터넷 도구 (날씨 · 검색 · 메일) */
   internet?: { weather?: boolean; search?: boolean; email?: boolean }
+  /** 이미지를 보는 도구(describe_image)를 쓸 수 있는가 (이미지를 볼 수 있는 모델일 때만) */
+  vision?: boolean
   platform: NodeJS.Platform
   now: Date
 }
@@ -127,6 +129,10 @@ export function buildSystemPrompt(context: PromptContext): string {
     email &&
       '- 메일을 보내 달라고 하면 send_email 을 호출해. 받는 사람의 주소와 보낼 내용을 사용자가 이미 말했으면 되묻지 말고 바로 호출해 (보낼 내용은 승인 버튼과 함께 사용자에게 그대로 보이니까 네가 다시 확인하지 않아도 돼). 주소는 사용자가 말했거나 사용자가 가리킨 파일에 적혀 있는 것만 쓰고, 그런 주소가 없을 때만 물어봐. 제목을 말하지 않았으면 내용에 맞게 네가 붙여.'
   ].filter(Boolean)
+  // 이미지를 볼 수 있는 모델일 때만 넣는다 (없는 도구를 부르게 하지 않으려고)
+  const imageRule = context.vision
+    ? '- 사진·그림 파일(jpg·png·gif·bmp·webp)이 어떤 파일인지, 안에 무엇이 있는지 물으면 describe_image 로 직접 보고 답해. 도구 결과에 적힌 것만 말하고, "강아지가 찍힌 사진(jpg 파일)이에요" 처럼 무엇이 담긴 어떤 파일인지 알려 줘.\n'
+    : ''
 
   return `너는 '감자'야. 사용자의 ${deviceName(context.platform)}에서 파일과 폴더를 대신 살펴보고 정리해 주는 데스크톱 비서(PotatoDesk)야.${
     extras.length > 0 ? ` ${extras.join(', ')}도 도구로 해.` : ''
@@ -141,7 +147,7 @@ ${describeScopes(context)}
 - 여러 단계가 필요한 일은 모든 단계가 끝날 때까지 도구를 이어서 호출해. "~하겠습니다" 하고 말만 한 채 멈추면 안 돼. 설명은 다 끝낸 뒤에 한 번만 해.
 - 경로는 항상 ${context.platform === 'win32' ? '드라이브 문자부터 시작하는' : '/ 로 시작하는'} 절대 경로로 써. 경로 구분자는 "${separator}" 야.
 - ${searchRule(context)} 내용을 읽을 때는 read_text_file 을 써 (글로 된 파일만 읽을 수 있어).
-- 읽은 파일을 요약하거나 옮겨 적어 새 파일을 만들 때는, 방금 읽은 도구 결과에 실제로 적혀 있는 내용만 써. 숫자·날짜·이름을 바꾸거나 없는 내용을 보태지 마.
+${imageRule}- 읽은 파일을 요약하거나 옮겨 적어 새 파일을 만들 때는, 방금 읽은 도구 결과에 실제로 적혀 있는 내용만 써. 숫자·날짜·이름을 바꾸거나 없는 내용을 보태지 마.
 - 폴더를 정리해 달라고 하면 organize_files 를 한 번 호출해. 나누는 기준을 따로 말하지 않았으면 rules 없이 path 만 주면 종류별 폴더로 나뉘어. 기준을 말했을 때만 rules 를 써 (예: "PDF는 보고서 폴더로" → folder "보고서", pattern "*.pdf"). 하나씩 옮기지 마.
 - 파일 하나만 옮기거나 이름을 바꿀 때는 move_file 을 써. write_file · move_file 은 대상 폴더가 없으면 실패하니 create_directory 로 먼저 만들어.
 - delete_file 은 휴지통으로 보내는 도구야. 사용자가 지워 달라고 했을 때만 써.

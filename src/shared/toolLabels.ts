@@ -81,6 +81,8 @@ export function describeTool(name: string, args: Readonly<Record<string, unknown
     case 'read_text_file':
     case 'read_media_file':
       return { kind: 'read', title: '파일 읽기', label: `${file} 읽기`, progress: `${file} 읽는 중...` }
+    case 'describe_image':
+      return { kind: 'image', title: '이미지 보기', label: `${file} 보기`, progress: `${file} 보는 중...` }
     case 'read_multiple_files': {
       const count = Array.isArray(args.paths) ? args.paths.length : 0
       return { kind: 'read', title: '파일 읽기', label: `파일 ${count}개 읽기`, progress: `파일 ${count}개 읽는 중...` }

@@ -24,6 +24,7 @@ export type ToolStatus = 'awaiting' | 'running' | 'done' | 'error' | 'blocked' |
 export type ToolKind =
   | 'list'
   | 'read'
+  | 'image'
   | 'write'
   | 'edit'
   | 'mkdir'
@@ -188,6 +189,8 @@ export interface PotatoApi {
   /** 감자를 기본 자리(오른쪽 아래)로 돌려보낸다 */
   resetPosition(): void
   sendMessage(text: string): Promise<SendResult>
+  /** 곧 말을 걸 것 같다(채팅을 열었다 · 글을 쓰기 시작했다): 모델이 내려가 있으면 미리 올려 두게 한다 */
+  warmModel(): void
   abort(): void
   resetConversation(): void
   /** edits = 승인 카드에서 고른 보내는 계정 · 고친 제목과 본문 (메일). 가드가 다시 검사한다 */

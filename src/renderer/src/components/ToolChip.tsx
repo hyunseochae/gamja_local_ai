@@ -10,6 +10,7 @@ import {
   FolderPlus,
   Globe,
   Hourglass,
+  Image,
   Info,
   LoaderCircle,
   Mail,
@@ -28,6 +29,7 @@ import type { ToolKind, ToolStatus } from '@shared/types'
 export const TOOL_ICON: Record<ToolKind, LucideIcon> = {
   list: FolderOpen,
   read: FileText,
+  image: Image,
   write: PencilLine,
   edit: PencilLine,
   mkdir: FolderPlus,

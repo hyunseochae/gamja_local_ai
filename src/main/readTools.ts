@@ -5,12 +5,14 @@
  * 읽기 범위를 PC 전체로 넓혀도 서버는 그대로 좁게 두고(쓰기에 대한 이중 방어), 그 밖을 읽는 일은 여기서 맡는다.
  *
  * 어느 경로를 읽어도 되는지는 가드가 정한다. 이 함수들은 가드가 검증한 경로만 받으며,
- * 하위 폴더를 훑는 searchFiles 는 내려갈 때마다 canRead 로 다시 묻는다.
+ * 하위 폴더를 훑는 searchFiles 는 내려갈 때마다 가드에게 다시 묻는다 (Guard.readWalk — 없으면 canRead).
  */
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { formatDateTime, formatSize, formatWhen } from './fileFormat'
+import type { ReadWalk } from './guard'
+import { IMAGE_EXTENSIONS } from './imageTools'
 import type { ToolResult } from './mcpManager'
 
 const message = (error: unknown): string => (error instanceof Error ? error.message : String(error))
@@ -43,7 +45,11 @@ function lineCount(value: unknown): number | null {
 }
 
 /** 텍스트 파일을 읽는다. head·tail 은 앞·뒤 N줄. */
-export async function readTextFile(file: string, options: { head?: unknown; tail?: unknown } = {}): Promise<ToolResult> {
+export async function readTextFile(
+  file: string,
+  /** canSeeImages: 이미지를 보는 도구(describe_image)를 지금 쓸 수 있다 — 이미지 파일을 만나면 그 도구를 쓰라고 알려 준다 */
+  options: { head?: unknown; tail?: unknown; canSeeImages?: boolean } = {}
+): Promise<ToolResult> {
   const head = lineCount(options.head)
   const tail = head === null ? lineCount(options.tail) : null
   let handle: fs.promises.FileHandle | undefined
@@ -65,6 +71,9 @@ export async function readTextFile(file: string, options: { head?: unknown; tail
     let text = decodeText(start > 0 ? buffer.subarray(start) : buffer)
     if (text === null) {
       const extension = path.extname(file).toLowerCase() || '확장자 없음'
+      if (options.canSeeImages && IMAGE_EXTENSIONS.has(extension)) {
+        return { text: `이미지 파일입니다: ${path.basename(file)} (${formatSize(stat.size)}). 무엇이 담겨 있는지 보려면 describe_image 를 쓰세요.`, isError: true }
+      }
       return {
         text: `글로 된 파일이 아니라서 내용을 읽을 수 없습니다: ${path.basename(file)} (${extension}, ${formatSize(stat.size)}). 읽을 수 있는 것은 txt·md·csv·json·코드 같은 텍스트 파일입니다.`,
         isError: true
@@ -98,6 +107,11 @@ export async function readTextFile(file: string, options: { head?: unknown; tail
 export const SEARCH_LIMIT = 40
 const SEARCH_COLLECT_LIMIT = 400
 const SEARCH_BUDGET_MS = 6000
+/**
+ * 한 번에 함께 읽는 폴더 수. 훑는 순서(얕은 폴더부터)는 그대로다.
+ * 실측(Windows, 홈 폴더 7,868개): 하나씩 읽으면 폴더를 읽는 데만 3.1초, 8개씩이면 0.9초, 32개씩이어도 0.9초.
+ */
+const SEARCH_WIDTH = 8
 /**
  * 내려가지 않는 폴더: 훑는 데 오래 걸리고 사용자의 파일이 있을 곳이 아니다 (직접 지정하면 그 안은 찾는다).
  * 이름으로 거르는 것은 어디에 있든 건너뛴다.
@@ -270,6 +284,11 @@ export function nameMatcher(rawPattern: string): (name: string) => boolean {
 export interface SearchOptions {
   /** 그 경로를 읽어도 되는가 (가드) */
   canRead: (target: string) => boolean
+  /**
+   * 가드가 만들어 주는, 훑는 동안 쓰는 읽기 판정 (Guard.readWalk). 주어지면 하위 항목은 canRead 대신 이것으로 묻는다 —
+   * 같은 답을 내지만 항목마다 실경로를 다시 풀지 않아 훨씬 빠르다. 시작 폴더를 읽을 수 없으면 null 을 돌려준다.
+   */
+  readWalk?: (root: string) => ReadWalk | null
   now: Date
   limit?: number
   budgetMs?: number
@@ -298,7 +317,6 @@ export async function searchFiles(root: string, pattern: string, options: Search
   const sought = also !== '' && nameKey(also) !== nameKey(pattern) ? `${pattern}" · "${also}` : pattern
   const mayDescend = descendFilter(options.platform ?? process.platform, options.home ?? os.homedir())
   const deadline = Date.now() + budgetMs
-  const queue = [root]
   type Hit = { full: string; isDir: boolean; score: number }
   const found: Hit[] = []
   const partial: Hit[] = []
@@ -311,7 +329,16 @@ export async function searchFiles(root: string, pattern: string, options: Search
     return { text: `폴더를 열 수 없습니다: ${message(error)}`, isError: true }
   }
 
-  while (queue.length > 0) {
+  // 하위 항목을 읽어도 되는지: 가드의 훑기용 판정이 있으면 그것으로, 없으면 항목마다 canRead 로 묻는다.
+  // 여기서 묻는 항목은 모두 readdir 가 "링크가 아닌 진짜 폴더 · 파일"이라고 알려 준 것이다 (링크는 아래에서 건너뛴다).
+  const walk = options.readWalk ? options.readWalk(root) : undefined
+  if (walk === null) return { text: `읽을 수 없는 폴더입니다: ${root}`, isError: true }
+  const allowed = walk ? (dir: string, name: string): boolean => walk.allows(dir, name) : (dir: string, name: string): boolean => canRead(path.join(dir, name))
+
+  // 얕은 폴더부터, 한 번에 SEARCH_WIDTH 개씩 함께 읽는다
+  const queue = [walk ? walk.root : root]
+  let head = 0
+  while (head < queue.length) {
     if (Date.now() > deadline) {
       cut = 'time'
       break
@@ -320,25 +347,29 @@ export async function searchFiles(root: string, pattern: string, options: Search
       cut = 'count'
       break
     }
-    const dir = queue.shift() as string
-    let entries: fs.Dirent[]
-    try {
-      entries = await fs.promises.readdir(dir, { withFileTypes: true })
-    } catch {
-      continue // 권한이 없는 폴더 등
-    }
-    visited++
-    for (const entry of entries) {
-      const full = path.join(dir, entry.name)
-      const isDir = entry.isDirectory()
-      if (!isDir && !entry.isFile()) continue // 링크·장치 등은 건너뛴다
-      const points = score(entry.name)
-      if (points >= FOUND) {
-        if (canRead(full)) found.push({ full, isDir, score: points })
-      } else if (points > 0 && partial.length < SEARCH_COLLECT_LIMIT && canRead(full)) {
-        partial.push({ full, isDir, score: points })
+    const batch = queue.slice(head, head + SEARCH_WIDTH)
+    head += batch.length
+    const listings = await Promise.all(
+      // 권한이 없는 폴더 등은 건너뛴다
+      batch.map((dir) => fs.promises.readdir(dir, { withFileTypes: true }).catch(() => null))
+    )
+    for (let index = 0; index < batch.length; index++) {
+      const entries = listings[index]
+      if (entries === null) continue
+      const dir = batch[index]
+      visited++
+      for (const entry of entries) {
+        const isDir = entry.isDirectory()
+        if (!isDir && !entry.isFile()) continue // 링크·장치 등은 건너뛴다
+        const full = path.join(dir, entry.name)
+        const points = score(entry.name)
+        if (points >= FOUND) {
+          if (allowed(dir, entry.name)) found.push({ full, isDir, score: points })
+        } else if (points > 0 && partial.length < SEARCH_COLLECT_LIMIT && allowed(dir, entry.name)) {
+          partial.push({ full, isDir, score: points })
+        }
+        if (isDir && mayDescend(full, entry.name) && allowed(dir, entry.name)) queue.push(full)
       }
-      if (isDir && mayDescend(full, entry.name) && canRead(full)) queue.push(full)
     }
   }
 

@@ -395,10 +395,68 @@ export function checkPathScope(resolved: string, role: PathRole, policy: GuardPo
   return `새 파일은 ${create.join(', ')} 안에만 만들 수 있습니다 (요청한 경로: ${shown})`
 }
 
+/**
+ * 폴더를 훑는 도구(search_files)가 하위 항목마다 "읽어도 되는가"를 묻는 창구. Guard.readWalk 가 만든다.
+ *
+ * canRead 와 같은 범위 판정을 내되, 하위 항목의 실경로를 다시 풀지 않는다.
+ * readdir 가 "링크가 아닌 진짜 폴더 · 파일"이라고 알려 준 항목의 실경로는 부모의 실경로 + 이름이기 때문이다
+ * (심볼릭 링크 · 정션은 readdir 가 링크로 알려 주고, 훑는 쪽이 건너뛴다).
+ *
+ * 실측(Windows, 홈 폴더 7,868개): 하위 폴더마다 canRead 를 부르면 그것만 약 6초가 걸려(한 번에 0.7ms — realpath 0.3~0.4ms +
+ * 읽기 차단 목록 37개와 견주기), 홈 폴더 전체 찾기가 6초 제한에 매번 걸려 절반에서 끊겼다. 이 창구로는 7,877번에 0.2초.
+ * 같은 홈 폴더(숨김 폴더 · AppData 포함 14,510개 항목)에서 canRead 와 견주어 답이 다른 것은 1개였다: 운영체제가 열어 주지
+ * 않는 폴더(realpath 가 권한 오류로 실패)를 canRead 는 "확인할 수 없음"으로 막고, 여기서는 범위만 보고 통과시킨다.
+ * 그런 폴더는 읽으려 할 때 운영체제가 막으므로(훑는 쪽이 건너뛴다) 안이 드러나지 않는다.
+ */
+export interface ReadWalk {
+  /** 가드가 실경로로 풀어 읽어도 된다고 확인한, 훑기의 시작 폴더 */
+  readonly root: string
+  /**
+   * parent 바로 아래의 항목 name 을 읽어도 되는가.
+   * parent 는 root 이거나, 이 함수가 참을 돌려준 폴더여야 한다. name 은 readdir 가 준 진짜 폴더 · 파일의 이름이어야 한다.
+   */
+  allows(parent: string, name: string): boolean
+}
+
+/** 견줄 후보를 고르는 데만 쓰는 느슨한 꼴. 같은 곳을 가리키는 두 경로는 (대소문자 · 한글 자모 분리와 상관없이) 이 꼴이 같다 */
+const looseKey = (value: string): string => value.normalize('NFC').toLowerCase()
+
+/**
+ * root 는 실경로이고 읽기 범위 검사를 통과한 폴더여야 한다 (Guard.readWalk 가 확인하고 넘긴다).
+ *
+ * 부모가 읽을 수 있는 폴더일 때, 그 바로 아래 항목의 판정이 부모와 달라질 수 있는 것은
+ * 그 항목 자신이 읽기 차단 목록의 한 줄이거나(차단됨), 허용 폴더 그 자체일 때(차단 목록과 겹쳐도 허용됨)뿐이다 —
+ * 범위 검사는 "어느 폴더의 안인가"만 보는데, 부모가 그 폴더의 안이 아니었다면 자식이 안에 들려면 자식이 곧 그 폴더여야 한다.
+ * 그래서 그런 자리(marked)에 걸리는 항목만 checkPathScope 로 제대로 묻고, 나머지는 부모의 판정을 그대로 잇는다.
+ * macOS 는 네트워크 볼륨이 평범한 폴더 자리에 붙으므로(그 목록은 실행 중에 바뀐다) 모든 항목을 checkPathScope 로 묻는다.
+ */
+function createReadWalk(root: string, policy: GuardPolicy): ReadWalk {
+  const marked = new Set([...(policy.readBlocked ?? []), ...trustedRoots(policy)].map(looseKey))
+  const under = root.endsWith(path.sep) ? root : root + path.sep
+  return {
+    root,
+    allows(parent, name) {
+      // 이 창구는 root 아래를 내려가며 묻는 데만 쓴다. 다른 경로는 canRead 로 물어야 한다
+      if (parent !== root && !parent.startsWith(under)) return false
+      if (name === '' || name === '.' || name === '..' || name.includes('/') || name.includes(path.sep) || name.includes('\0')) return false
+      try {
+        assertPlainPath(name)
+      } catch {
+        return false
+      }
+      const full = path.join(parent, name)
+      if (process.platform !== 'darwin' && !marked.has(looseKey(full))) return true
+      return checkPathScope(full, 'read', policy) === null
+    }
+  }
+}
+
 /** 파일시스템 도구별 경로 인자와 그 용도 */
 const PATH_ARGUMENTS: Record<string, Readonly<Record<string, PathRole>>> = {
   read_file: { path: 'read' },
   read_text_file: { path: 'read' },
+  // 이미지를 이 PC 의 모델에게 보여 준다 (imageTools.ts). 읽을 수 있는 어느 파일이든
+  describe_image: { path: 'read' },
   read_media_file: { path: 'read' },
   read_multiple_files: { paths: 'read' },
   list_directory: { path: 'read' },
@@ -1024,6 +1082,19 @@ export class Guard {
       return checkPathScope(resolved, 'read', this.policy) === null
     } catch {
       return false
+    }
+  }
+
+  /**
+   * target 폴더 아래를 훑을 때 하위 항목마다 쓰는 읽기 판정을 만든다. target 을 읽을 수 없으면 null.
+   * target 은 여기서 canRead 와 똑같이 실경로로 풀어 검사하고, 그 아래의 진짜 폴더 · 파일만 실경로를 다시 풀지 않고 판정한다.
+   */
+  readWalk(target: string): ReadWalk | null {
+    try {
+      const root = resolveSafePath(target, this.policy.allowedDirectories[0], this.home, trustedRoots(this.policy))
+      return checkPathScope(root, 'read', this.policy) === null ? createReadWalk(root, this.policy) : null
+    } catch {
+      return null
     }
   }
 

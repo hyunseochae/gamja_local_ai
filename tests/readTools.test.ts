@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { Guard, normalizeAllowedDirectories, normalizeReadBlocked } from '../src/main/guard'
 import { copyFile, fileInfo, nameMatcher, nameScorer, READ_LIMIT_BYTES, readTextFile, romanize, searchFiles } from '../src/main/readTools'
 
 let dir: string
@@ -121,6 +122,68 @@ describe('이름으로 찾기 (search_files)', () => {
     expect(result.text).not.toContain('readme.pdf')
     expect(result.text).not.toContain('x.pdf')
     expect(result.text).not.toContain('key.pdf')
+  })
+
+  it('가드의 훑기용 판정(readWalk)이 있으면 하위 항목은 그것으로 묻는다', async () => {
+    file('top.pdf')
+    file('docs/deep/report.pdf')
+    file('secret/key.pdf')
+    file('docs/secret.pdf')
+    const asked: string[] = []
+    const result = await searchFiles(dir, '*.pdf', {
+      now,
+      // 훑기용 판정이 있으면 항목마다 canRead 를 부르지 않는다
+      canRead: () => {
+        throw new Error('canRead 를 불러서는 안 된다')
+      },
+      readWalk: (start) => ({
+        root: start,
+        allows: (parent, name) => {
+          asked.push(path.join(parent, name))
+          return name !== 'secret' && name !== 'secret.pdf'
+        }
+      })
+    })
+    expect(result.text).toContain('2개 찾음')
+    expect(result.text).toContain(path.join(dir, 'top.pdf'))
+    expect(result.text).toContain(path.join(dir, 'docs', 'deep', 'report.pdf'))
+    expect(result.text).not.toContain('key.pdf')
+    expect(result.text).not.toContain('secret.pdf')
+    // 막힌 폴더의 안은 들여다보지도 않는다
+    expect(asked).not.toContain(path.join(dir, 'secret', 'key.pdf'))
+    // 시작 폴더를 읽을 수 없으면 찾지 않는다
+    const refused = await searchFiles(dir, '*.pdf', { now, canRead: () => true, readWalk: () => null })
+    expect(refused.isError).toBe(true)
+    expect(refused.text).not.toContain('top.pdf')
+  })
+
+  it('실제 가드를 물려도 canRead 로 물었을 때와 같은 결과를 낸다', async () => {
+    file('top.pdf')
+    file('docs/deep/report.pdf')
+    file('docs/보고서 모음/2026 보고서.pdf')
+    file('vault/key.pdf')
+    file('work/private/plan.pdf')
+    for (let i = 0; i < 30; i++) file(`many/folder ${i}/sub/item ${i}.pdf`)
+    const guard = new Guard(
+      {
+        allowedDirectories: normalizeAllowedDirectories([path.join(dir, 'work')], dir),
+        readEverywhere: true,
+        readBlocked: normalizeReadBlocked([path.join(dir, 'vault'), path.join(dir, 'work', 'private')], dir),
+        requireApprovalFor: [],
+        blockedCommands: []
+      },
+      dir
+    )
+    for (const pattern of ['*.pdf', '보고서', 'item 7']) {
+      const slow = await searchFiles(dir, pattern, { now, canRead: (target) => guard.canRead(target) })
+      const fast = await searchFiles(dir, pattern, { now, canRead: (target) => guard.canRead(target), readWalk: (start) => guard.readWalk(start) })
+      expect(fast.text, pattern).toBe(slow.text)
+    }
+    const all = await searchFiles(dir, '*.pdf', { now, canRead: () => false, readWalk: (start) => guard.readWalk(start), limit: 100 })
+    expect(all.text).toContain('34개 찾음')
+    expect(all.text).not.toContain('key.pdf')
+    // 허용 폴더 안은 차단 목록에 있어도 읽는다
+    expect(all.text).toContain(path.join(dir, 'work', 'private', 'plan.pdf'))
   })
 
   it('macOS: 앱 데이터(~/Library)와 꾸러미(.app) 안으로는 내려가지 않는다', async () => {

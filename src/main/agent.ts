@@ -40,6 +40,11 @@ export interface AgentOptions {
    * 주지 않으면 "어느 폴더에서 찾을까요?" 하고 되묻는 답을 그대로 둔다.
    */
   searchRoot?: string
+  /**
+   * 모델을 쓴 뒤 메모리에 남아 있다고 볼 시간(ms). 이 안에는 미리 깨우지 않는다.
+   * 주지 않으면 4분 (Ollama 의 기본값 5분보다 조금 짧게).
+   */
+  modelStaysLoadedMs?: number
 }
 
 /** 모델에게 돌려주는 도구 결과의 최대 길이 */
@@ -471,6 +476,20 @@ export function extractInlineToolCalls(content: string): { calls: LlmToolCall[];
   return { calls, rest: calls.length > 0 ? kept.join('').replace(/\n{3,}/g, '\n\n').trim() : content }
 }
 
+/**
+ * 모델을 쓴 뒤 이만큼은 메모리에 남아 있다고 본다. 이 안에는 다시 깨우지 않는다.
+ * (Ollama 는 기본으로 마지막 요청 뒤 5분 동안 모델을 올려 둔다. 그보다 조금 짧게 잡는다. AgentOptions.modelStaysLoadedMs 로 바꾼다)
+ */
+const MODEL_STAYS_LOADED_MS = 4 * 60 * 1000
+
+/** 멈추기 신호가 오면 끝나는 약속 (기다리던 일을 그만 기다리게 하는 데 쓴다) */
+function aborted(signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal.aborted) resolve()
+    else signal.addEventListener('abort', () => resolve(), { once: true })
+  })
+}
+
 export class Agent {
   private history: LlmMessage[] = []
   private controller: AbortController | null = null
@@ -482,11 +501,50 @@ export class Agent {
   private mailTalk: string[] = []
   /** 이 대화에서 메일이 실제로 나간 적이 있다 ("메일 갔어?" 에 "보냈습니다" 라고 답한 것을 거짓말로 몰지 않는 데 쓴다) */
   private mailDelivered = false
+  /** 모델을 마지막으로 쓴(또는 깨운) 때. 그 뒤 한동안은 모델이 메모리에 남아 있다 */
+  private modelUsedAt = 0
+  /** 모델을 미리 깨우는 중이면 그 일 */
+  private warming: Promise<void> | null = null
 
   constructor(private readonly options: AgentOptions) {}
 
   get busy(): boolean {
     return this.controller !== null
+  }
+
+  /** 모델에게 보여 줄 도구 목록 */
+  private llmTools(): LlmTool[] {
+    return this.options.tools.definitions().map((tool) => ({
+      type: 'function',
+      function: { name: tool.name, description: tool.description, parameters: tool.parameters }
+    }))
+  }
+
+  /**
+   * 사용자가 곧 말을 걸 것 같을 때(채팅을 열었거나 글을 쓰기 시작했을 때) 모델을 미리 깨워 둔다.
+   * 모델이 메모리에서 내려가 있으면 첫 답이 모델을 올리는 시간만큼 늦는다 — 그 시간을 사용자가 글을 쓰는 동안으로 옮긴다.
+   * 보내는 글은 진짜 요청과 앞부분이 같다(시스템 프롬프트 · 도구 목록 · 지금까지의 대화). 대화 기록은 바꾸지 않는다.
+   * 얼마 전에 모델을 썼으면(아직 올라와 있다) 아무것도 하지 않는다.
+   */
+  warmUp(): void {
+    const { llm, tools } = this.options
+    if (!llm.warm || this.controller || this.warming) return
+    if (Date.now() - this.modelUsedAt < (this.options.modelStaysLoadedMs ?? MODEL_STAYS_LOADED_MS)) return
+    // 실패해도 바로 다시 깨우려 들지 않는다 (모델을 올리지 못하는 상태에서 같은 시도를 되풀이하지 않게)
+    this.modelUsedAt = Date.now()
+    const generation = this.generation
+    this.warming = (async () => {
+      try {
+        await tools.ready()
+        if (generation !== this.generation || this.controller) return
+        await llm.warm?.([...this.contextMessages(), { role: 'user', content: '.' }], this.llmTools())
+        this.modelUsedAt = Date.now()
+      } catch {
+        // 깨우지 못했다: 사용자가 말을 걸면 그때의 요청이 알려 준다
+      } finally {
+        this.warming = null
+      }
+    })()
   }
 
   /** 진행 중인 작업을 멈춘다. 대기 중인 승인은 거절로 끝난다. */
@@ -535,10 +593,10 @@ export class Agent {
     try {
       emit({ type: 'status', runId, text: '생각하는 중...' })
       await tools.ready()
-      const llmTools: LlmTool[] = tools.definitions().map((tool) => ({
-        type: 'function',
-        function: { name: tool.name, description: tool.description, parameters: tool.parameters }
-      }))
+      const llmTools = this.llmTools()
+      // 모델을 깨우는 중이면 끝나기를 기다린다: 같은 글을 두 요청이 동시에 읽지 않고, 깨우면서 읽혀 둔 앞부분을 그대로 쓴다.
+      // (멈추기를 누르면 기다리지 않는다)
+      if (this.warming) await Promise.race([this.warming, aborted(signal)])
 
       let callCount = 0
       let nudges = 0
@@ -792,6 +850,7 @@ export class Agent {
       }
     } finally {
       this.controller = null
+      this.modelUsedAt = Date.now()
       this.options.guard.cancelPending()
       if (generation === this.generation) this.repairHistory()
       emit({ type: 'run-end', runId, reason, message })

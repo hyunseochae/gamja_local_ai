@@ -26,6 +26,18 @@ describe('config.yaml', () => {
     expect(config.mcpServers.filesystem.command).toBe('npx')
   })
 
+  it('모델 미리 올리기는 기본으로 켜져 있고, 이미지를 볼 수 있는지는 적지 않으면 모델에게 물어본다', () => {
+    const config = parseConfig({}, dir)
+    expect(config.llm.warmUp).toBe(true)
+    expect(config.llm.vision).toBeUndefined()
+    expect(parseConfig({ llm: { warmUp: false, vision: false } }, dir).llm).toMatchObject({ warmUp: false, vision: false })
+    expect(() => parseConfig({ llm: { vision: 'auto' } }, dir)).toThrow()
+    // 모델을 메모리에 남겨 두는 시간: 적지 않으면 Ollama 의 기본값대로
+    expect(config.llm.keepAlive).toBeUndefined()
+    for (const value of ['30m', '2h', '90s', '-1']) expect(parseConfig({ llm: { keepAlive: value } }, dir).llm.keepAlive).toBe(value)
+    for (const value of ['forever', '30', '5 minutes', '-2', '']) expect(() => parseConfig({ llm: { keepAlive: value } }, dir), value).toThrow()
+  })
+
   it('로컬 전용: localhost 가 아닌 LLM 주소는 거부한다', () => {
     expect(() => parseConfig({ llm: { baseUrl: 'https://api.example.com' } }, dir)).toThrow()
     expect(() => parseConfig({ llm: { baseUrl: 'http://192.168.0.10:11434' } }, dir)).toThrow()

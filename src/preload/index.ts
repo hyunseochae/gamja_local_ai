@@ -29,6 +29,7 @@ const api: PotatoApi = {
   endDrag: () => ipcRenderer.send(IPC.dragEnd),
   resetPosition: () => ipcRenderer.send(IPC.resetPosition),
   sendMessage: (text) => ipcRenderer.invoke(IPC.send, text),
+  warmModel: () => ipcRenderer.send(IPC.warm),
   abort: () => ipcRenderer.send(IPC.abort),
   resetConversation: () => ipcRenderer.send(IPC.reset),
   respondApproval: (requestId, approved, edits) => ipcRenderer.send(IPC.approvalResponse, requestId, approved, approved ? edits : undefined),

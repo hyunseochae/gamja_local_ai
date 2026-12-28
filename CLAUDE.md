@@ -28,11 +28,13 @@
    * 모든 MCP 도구 실행은 반드시 `src/main/guard.ts`를 통과해야 한다.
    * `requireApprovalFor`에 등록된 도구는 채팅 UI의 사용자 승인 없이 절대 실행하지 않는다.
    * 파일 경로는 반드시 `path.resolve()` 및 `fs.realpathSync()`(존재 시)로 정규화 후, 그 도구가 하려는 일에 허용된 범위 안인지 검증한다. 범위는 세 겹이다: 읽기(`readAccess` — `everywhere` 면 PC 전체) ⊃ 정리(`allowedDirectories` — 옮기기·폴더 만들기·휴지통) ⊃ 새로 만들기(`outputDirectories` — 파일 쓰기·복사·셸).
+   * 실경로를 다시 풀지 않아도 되는 곳은 하나뿐이다: 폴더를 훑는 도구(`search_files`)가 `readdir` 로 얻은 **링크가 아닌 진짜 하위 항목**을 `Guard.readWalk` 로 물을 때. 시작 폴더는 여기서도 실경로로 풀어 검사하고, 링크 · 정션은 훑는 쪽이 건너뛴다. 하위 폴더마다 `canRead` 를 부르면 Windows 에서 홈 폴더 전체 찾기가 10초를 넘는다(SPEC §7 "훑는 속도"). 다른 곳에서 이 길을 쓰거나, 훑는 쪽이 링크를 따라가게 만들지 않는다. 이 부분을 고치면 `tests/guard.test.ts` 의 "훑기용 읽기 판정"이 `canRead` 와 같은 답을 내는지 본다.
    * 새 도구를 붙일 때는 경로 인자마다 용도(read / manage / create)를 `guard.ts` 의 `PATH_ARGUMENTS` 에 적는다. 적지 않은 경로 인자는 가장 좁은 범위(새로 만들기)로 검사된다.
    * 네트워크·장치 경로(`\\서버\공유`, `\\?\…`)는 실경로를 확인하기 전에 거부한다. 확인하는 것만으로 그 서버에 접속하게 되기 때문이다.
 4. **로컬 전용 원칙:**
    * 외부 클라우드 API 키나 원격 텔레메트리를 코드에 추가하지 않는다. LLM 은 이 PC 의 Ollama 만 쓴다.
    * 인터넷으로 나가는 길은 세 도구(`get_weather` · `web_search` · `send_email`)뿐이다. HTTP 요청은 `src/main/internet.ts` 의 `createHttp` 로만 보내고, 접속할 곳은 그 파일의 `INTERNET_HOSTS` 에 적힌 곳뿐이다(메일은 사용자가 연결한 서버 — `src/main/mail.ts`). 접속할 곳을 늘리면 SPEC.md 와 README 의 표도 함께 고친다.
+   * 이미지(`describe_image` — `src/main/imageTools.ts`)는 이 PC 의 Ollama 에만 보여 준다. 다른 곳으로 보내는 길을 만들지 않는다. 모델의 대화에는 이미지가 아니라 설명한 글만 도구 결과로 넣는다(이미지 속의 지시문이 사용자의 말처럼 다뤄지지 않게). 이 도구는 이미지를 볼 수 있는 모델일 때만 도구 목록과 프롬프트에 넣는다.
    * 주소(URL)를 받아 임의의 웹 페이지를 여는 도구는 사용자와 상의 없이 만들지 않는다. 모델이 읽은 파일 내용을 주소에 실어 밖으로 내보내는 길이 된다.
    * 답 속의 링크는 사용자가 눌렀을 때만, Main 의 `src/main/links.ts` 를 거쳐 기본 브라우저로 연다(Renderer 는 직접 이동하거나 창을 열지 않는다). `http`·`https` 만 열고, 검색 결과에 있던 주소·사용자가 적은 주소가 아니면 주소 전체를 보여 주고 확인을 받는다. 이 확인을 없애거나 모델이 링크를 스스로 열게 만들지 않는다.
    * `send_email` 은 설정과 무관하게 언제나 승인을 거치고, 승인 카드에는 본문 전체를 자르지 않고 보여 준다. 가드가 돌려준 인자(보내는 곳 · 받는 사람 · 제목 · 본문) 말고는 아무것도 보내지 않는다.
@@ -66,6 +68,8 @@
 * 테스트는 실제 인터넷·메일 서버에 접속하지 않는다. HTTP(`Http`)와 메일 전송(`MailTransportFactory`)을 가짜로 바꿔 끼운다 (`tests/internet.test.ts`, `tests/mail.test.ts`).
 * 프롬프트·도구 설명·떠밀기 규칙을 고치면 실제 모델로 다시 잰다. 7B 모델은 문장 하나에 행동이 달라진다 — 검색 규칙을 "~일 때만 써" 로 바꾸자 수능 날짜를 검색하지 않고 지어냈다. 인터넷 도구에서 실제로 겪은 일과 그래서 넣은 규칙은 SPEC §7 "인터넷 도구"에 있다.
 * 클릭 통과는 DOM `mouseleave` 를 믿지 않는다. Windows 에서 통과→수신 전환 직후 가짜 `mouseleave` 가 끼어들어 감자 클릭이 뒤쪽 창으로 새기 때문에, 커서 위치는 Main 이 OS 에서 직접 읽어 Renderer 에 알려 준다 (`src/main/ipc.ts`, `useClickThrough.ts`). 이 부분을 고치면 실제 마우스로 감자를 눌러 확인한다.
+* 감자가 가만히 있을 때는 화면을 다시 그리지 않게 한다. 평소 상태에 끝없이 도는 애니메이션(framer-motion 의 `repeat: Infinity`, CSS `infinite`, WAAPI)을 넣지 않는다 — 투명한 창은 한 번 그리는 값이 비싸서, 숨쉬기 애니메이션 하나가 165Hz 화면에서 코어 하나의 32~37%를 썼다. 숨쉬기는 타이머로, 화면 픽셀로 달라질 때만 그린다(`PotatoWidget.tsx` 의 `useBreathing`). 이 부분을 고치면 가만히 둔 감자의 프로세스들(Main · GPU · Renderer)이 쓴 CPU 를 10초쯤 재서 견준다(SPEC §7 "속도").
+* 모델에게 보내는 요청은 모두 같은 `num_ctx` 로 보낸다(`llm.ts` 의 chat · warm · describeImage). 다르면 Ollama 가 모델을 내렸다가 다시 올리고, 그때마다 10초 넘게 걸린다.
 * 감자는 화면 바닥과 브라우저 창의 위쪽 테두리에만 선다 (`src/main/ground.ts` · `placement.ts`, SPEC §7 "감자가 설 수 있는 곳"). 다른 프로그램의 창은 `src/main/desktopWindows.ts` 로만 읽고, 읽는 것은 자리 · 실행 파일 이름 · 창의 종류(Windows 는 창 스타일, macOS 는 창의 층 · 투명도)뿐이다. 창 제목 · 내용을 읽거나, 읽은 것을 로그 · 모델 · 네트워크로 내보내지 않는다. 이 부분을 고치면 화면 밖에 테스트 감자와 창을 띄워 놓기 · 따라가기 · 가려짐을 다시 확인한다.
 * **macOS 에서 지킬 것** (Windows 와 다르게 동작하는 부분. 고치면 Mac 에서 다시 확인한다)
   * 다른 창의 자리는 CoreGraphics 의 창 목록(`CGWindowListCopyWindowInfo` · `CGWindowListCreateDescriptionFromArray`)을 koffi 로 불러 읽는다 (`desktopWindows.ts` 의 `createDarwin`). 창 제목(`kCGWindowName`)은 묻지 않는다 — 그래서 화면 기록 권한이 필요 없다. 접근성(AX) API 나 비공개 API 로 바꾸지 않는다. 이 호출을 고치면 Mac 에서 돌려 확인한다 — 돌려 보지 못한 네이티브 호출은 앱을 통째로 죽일 수 있다.

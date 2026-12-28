@@ -17,6 +17,7 @@ export const IPC = {
   openLink: 'ui:open-link',
   command: 'ui:command',
   send: 'agent:send',
+  warm: 'agent:warm',
   abort: 'agent:abort',
   reset: 'agent:reset',
   agentEvent: 'agent:event',

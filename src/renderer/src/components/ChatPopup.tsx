@@ -559,7 +559,11 @@ export function ChatPopup({
               placeholder={nameAsk ? '불리고 싶은 이름을 적어 주세요' : '감자에게 부탁해 보세요'}
               aria-label="메시지 입력"
               className="thin-scroll max-h-[88px] min-w-0 flex-1 resize-none border-0 bg-transparent py-[6px] text-[13.5px] leading-[1.45] text-ink outline-none placeholder:text-ink-3"
-              onChange={(event) => setDraft(event.target.value)}
+              onChange={(event) => {
+                // 글을 쓰기 시작했다: 채팅을 열어 둔 채 한참 있었다면 모델이 내려가 있을 수 있으니 미리 올려 둔다
+                if (draft === '' && event.target.value !== '' && !nameAsk) window.potato.warmModel()
+                setDraft(event.target.value)
+              }}
               onKeyDown={(event) => {
                 // 한글 조합 중의 Enter 는 글자 확정이므로 보내지 않는다
                 if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {

@@ -27,6 +27,8 @@ export interface IpcContext {
   disconnectMail: (address: unknown) => MailAccountView[]
   /** 사용자가 답 속의 링크를 눌렀다: 열어도 되는 주소면 기본 브라우저로 연다 */
   openLink: (href: unknown, confirmed: boolean) => Promise<OpenLinkResult>
+  /** 채팅을 열거나 글을 쓰기 시작하면 모델을 미리 올려 둘지 (llm.warmUp) */
+  warmModel: boolean
   placement: WindowPlacement
   quit: () => void
 }
@@ -163,6 +165,12 @@ export function registerIpc(context: IpcContext): void {
 
     void agent.run(text.trim()).catch((error) => console.error('[agent]', error))
     return { ok: true }
+  })
+
+  // 사용자가 곧 말을 걸 것 같다(채팅을 열었다 · 글을 쓰기 시작했다): 모델이 내려가 있으면 미리 올려 둔다.
+  // 얼마나 자주 불리든 에이전트가 거른다(얼마 전에 모델을 썼거나 이미 일하는 중이면 아무것도 하지 않는다).
+  ipcMain.on(IPC.warm, (event) => {
+    if (trusted(event) && context.warmModel && !context.bootstrap().configError) agent.warmUp()
   })
 
   ipcMain.on(IPC.abort, (event) => {

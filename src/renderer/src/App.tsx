@@ -210,6 +210,8 @@ export default function App(): React.JSX.Element {
       setHarvestCount((count) => count + 1)
       setToast('')
       void checkHealth()
+      // 곧 말을 걸 테니, 모델이 메모리에서 내려가 있으면 글을 쓰는 동안 미리 올려 둔다
+      window.potato.warmModel()
     } else {
       // 이름을 바꾸려다 채팅을 닫았다면 그만둔 것으로 본다.
       setRenaming(false)

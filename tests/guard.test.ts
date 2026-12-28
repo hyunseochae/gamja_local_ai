@@ -622,6 +622,115 @@ describe('읽기 · 정리 · 새로 만들기 범위', () => {
     expect(new Guard(policy, home).canRead(path.join(outside, 'secret.txt'))).toBe(false)
     expect(new Guard(policy, home).canRead(path.join(allowed, 'note.txt'))).toBe(true)
   })
+
+  describe('훑기용 읽기 판정 (readWalk)', () => {
+    /**
+     * start 아래의 진짜 폴더 · 파일을 끝까지 내려가며, 훑기용 판정이 항목마다 canRead 와 같은 답을 내는지 견준다.
+     * (링크는 훑는 쪽이 건너뛰므로 묻지 않는다.) 막힌 항목들을 돌려준다.
+     */
+    const compare = (guard: Guard, start: string): { checked: number; refused: string[] } => {
+      const walk = guard.readWalk(start)
+      if (!walk) throw new Error(`시작 폴더를 읽을 수 없습니다: ${start}`)
+      const refused: string[] = []
+      let checked = 0
+      const queue = [walk.root]
+      while (queue.length > 0) {
+        const dir = queue.shift() as string
+        for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+          if (!entry.isDirectory() && !entry.isFile()) continue
+          const full = path.join(dir, entry.name)
+          const fast = walk.allows(dir, entry.name)
+          expect(fast, full).toBe(guard.canRead(full))
+          checked++
+          if (!fast) refused.push(full)
+          else if (entry.isDirectory()) queue.push(full)
+        }
+      }
+      return { checked, refused }
+    }
+
+    let tree: string
+    let layered: GuardPolicy
+
+    beforeAll(() => {
+      tree = path.join(root, 'walk')
+      const make = (...parts: string[]): string => {
+        const target = path.join(tree, ...parts)
+        fs.mkdirSync(path.dirname(target), { recursive: true })
+        fs.writeFileSync(target, 'x')
+        return target
+      }
+      make('home', 'docs', 'a', 'b', 'note.txt')
+      make('home', 'docs', 'report.pdf')
+      make('home', '.ssh', 'id_rsa')
+      make('home', 'vault', 'inner', 'deep.txt')
+      // 읽지 않는 곳 안에 있는 허용 폴더 / 허용 폴더 안에 있는 읽지 않는 곳
+      make('home', 'vault', 'ok', 'fine.txt')
+      make('work', 'private', 'memo.txt')
+      make('work', 'open', 'memo.txt')
+      // 차단 목록을 읽을 때는 없다가, 나중에 다른 대소문자로 생기는 폴더
+      const late = path.join(tree, 'home', 'Later')
+      layered = {
+        ...policy,
+        allowedDirectories: normalizeAllowedDirectories([path.join(tree, 'work'), path.join(tree, 'home', 'vault', 'ok')], home),
+        readEverywhere: true,
+        readBlocked: normalizeReadBlocked([path.join(tree, 'home', '.ssh'), path.join(tree, 'home', 'vault'), path.join(tree, 'work', 'private'), late], home)
+      }
+      make('home', 'later', 'token.txt')
+      // 밖을 가리키는 링크는 훑는 쪽이 건너뛴다
+      fs.symlinkSync(outside, path.join(tree, 'home', 'docs', 'link-out'), isWindows ? 'junction' : 'dir')
+    })
+
+    it('항목마다 canRead 와 같은 답을 낸다 (읽지 않는 곳 · 허용 폴더 · 둘이 겹친 곳)', () => {
+      const guard = new Guard(layered, home)
+      const { checked, refused } = compare(guard, tree)
+      expect(checked).toBeGreaterThan(12)
+      expect(refused).toContain(path.join(tree, 'home', '.ssh'))
+      expect(refused).toContain(path.join(tree, 'home', 'vault'))
+      // 허용 폴더 안은 차단 목록에 있어도 읽는다 (canRead 와 같다)
+      expect(refused).not.toContain(path.join(tree, 'work', 'private'))
+      // Windows · macOS 의 파일시스템은 대소문자를 가리지 않는다: 다른 대소문자로 생긴 폴더도 막는다
+      if (isWindows || isMac) expect(refused).toContain(path.join(tree, 'home', 'later'))
+      // 읽지 않는 곳 안의 허용 폴더에서 시작하면 그 안은 읽는다
+      expect(compare(guard, path.join(tree, 'home', 'vault', 'ok')).refused).toEqual([])
+    })
+
+    it('읽기 범위를 넓히지 않았으면 허용 폴더 안에서만 시작할 수 있다', () => {
+      const narrow = new Guard(policy, home)
+      expect(narrow.readWalk(outside)).toBeNull()
+      expect(narrow.readWalk(tree)).toBeNull()
+      const inside = compare(narrow, allowed)
+      expect(inside.checked).toBeGreaterThan(1)
+      expect(inside.refused).toEqual([])
+    })
+
+    it('읽을 수 없는 곳에서는 시작하지 못한다', () => {
+      const guard = new Guard(layered, home)
+      expect(guard.readWalk(path.join(tree, 'home', '.ssh'))).toBeNull()
+      expect(guard.readWalk(path.join(tree, 'home', 'vault', 'inner'))).toBeNull()
+      // 링크로 돌아가도 실경로로 판정한다
+      const detour = path.join(tree, 'home', 'docs', 'link-vault')
+      fs.symlinkSync(path.join(tree, 'home', 'vault'), detour, isWindows ? 'junction' : 'dir')
+      expect(guard.readWalk(detour)).toBeNull()
+      expect(guard.readWalk(path.join(tree, 'home', 'docs', 'link-out'))?.root).toBe(outside)
+      if (isWindows) expect(guard.readWalk('\\\\192.0.2.1\\share')).toBeNull()
+    })
+
+    it('시작 폴더 아래의 이름 하나만 묻는 데 쓸 수 있다', () => {
+      const walk = new Guard(layered, home).readWalk(path.join(tree, 'home', 'docs'))
+      if (!walk) throw new Error('읽을 수 있어야 한다')
+      expect(walk.allows(walk.root, 'a')).toBe(true)
+      expect(walk.allows(path.join(walk.root, 'a'), 'b')).toBe(true)
+      // 시작 폴더 밖의 경로 (canRead 로는 읽을 수 있는 곳이어도, 이 창구로는 묻지 못한다)
+      expect(walk.allows(outside, 'secret.txt')).toBe(false)
+      expect(walk.allows(path.join(tree, 'home'), 'docs')).toBe(false)
+      expect(walk.allows(`${walk.root}-evil`, 'x')).toBe(false)
+      // 이름 하나가 아닌 것
+      for (const name of ['', '.', '..', 'a/b', `a${path.sep}b`, `..${path.sep}.ssh`, 'a\0b']) expect(walk.allows(walk.root, name), JSON.stringify(name)).toBe(false)
+      // Windows 에서 다른 파일 · 장치를 가리키게 되는 이름
+      if (isWindows) for (const name of ['con', 'NUL.txt', 'note.txt:stream', 'name.', 'name ']) expect(walk.allows(walk.root, name), name).toBe(false)
+    })
+  })
 })
 
 describe('이 컴퓨터 밖의 볼륨 (macOS)', () => {

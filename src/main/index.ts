@@ -33,7 +33,7 @@ import { Guard, isInside } from './guard'
 import { createHttp } from './internet'
 import { registerIpc } from './ipc'
 import { LinkBook } from './links'
-import { OllamaClient } from './llm'
+import { keepAliveMs, OllamaClient } from './llm'
 import { MailAccountStore } from './mail'
 import { McpManager } from './mcpManager'
 import { WindowPlacement } from './placement'
@@ -51,6 +51,20 @@ const TRAY_SCALES: [number, string][] = [
   [1.5, '아주 크게 (150%)']
 ]
 const TRAY_ICONS: Record<Season, string> = { spring: springIcon, summer: summerIcon, autumn: autumnIcon, winter: winterIcon }
+
+/**
+ * 큰 사진을 모델에게 건네기 전에 줄인다 (imageTools.ts 의 shrink). 긴 변이 maxSide 를 넘지 않게 줄여 돌려주고,
+ * 줄일 필요가 없거나 풀 수 없는 형식(nativeImage 는 PNG · JPEG 만 푼다)이면 null — 그때는 파일 그대로 건넨다.
+ * PNG 는 PNG 로 돌려준다 (투명한 바탕이 JPEG 에서는 검게 칠해진다).
+ */
+function shrinkImage(image: Buffer, maxSide: number): Buffer | null {
+  const picture = nativeImage.createFromBuffer(image)
+  if (picture.isEmpty()) return null
+  const { width, height } = picture.getSize()
+  if (Math.max(width, height) <= maxSide) return null
+  const resized = width >= height ? picture.resize({ width: maxSide, quality: 'good' }) : picture.resize({ height: maxSide, quality: 'good' })
+  return image[0] === 0x89 ? resized.toPNG() : resized.toJPEG(88)
+}
 
 const isDev = !app.isPackaged
 const isMac = process.platform === 'darwin'
@@ -246,8 +260,34 @@ function start(): void {
     allowedDirectories,
     cwd: appRoot,
     home,
-    clientVersion: app.getVersion()
+    clientVersion: app.getVersion(),
+    // 함께 설치된 서버는 npx 를 거치지 않고 Electron 을 Node 로 돌려 바로 띄운다 (안 되면 설정의 명령으로 다시 띄운다)
+    runtime: process.execPath
   })
+  const llm = new OllamaClient({
+    baseUrl: config.llm.baseUrl,
+    model: config.llm.model,
+    temperature: config.llm.temperature,
+    numCtx: config.llm.numCtx,
+    maxResponseTokens: config.llm.maxResponseTokens,
+    think: config.llm.think,
+    vision: config.llm.vision,
+    keepAlive: config.llm.keepAlive
+  })
+  // 지금 모델이 이미지를 볼 수 있는가 (설정에 적지 않았으면 Ollama 에 물어본다). 볼 수 있을 때만 이미지 보기 도구를 내놓는다.
+  // Ollama 가 아직 꺼져 있으면 알아낼 때까지 가끔 다시 묻는다.
+  let canSeeImages = config.llm.vision ?? false
+  const probeVision = async (): Promise<boolean> => {
+    const answer = await llm.vision()
+    if (answer !== null) canSeeImages = answer
+    return answer !== null
+  }
+  void probeVision().then((known) => {
+    if (known) return
+    const retry = setInterval(() => void probeVision().then((done) => done && clearInterval(retry)), 15_000)
+    app.once('before-quit', () => clearInterval(retry))
+  })
+
   const tools = new ToolRegistry(
     guard,
     mcp,
@@ -257,22 +297,21 @@ function start(): void {
       allowedDirectories,
       outputDirectories,
       canRead: (target) => guard.canRead(target),
+      readWalk: (root) => guard.readWalk(root),
       trash: (target) => shell.trashItem(target),
       internet: {
         weather: internet.weather ? (place, days, signal) => getWeather(place, days, http, signal) : undefined,
         search: internet.search ? (query, signal) => webSearch(query, searchProvider, config.internet.search.maxResults, signal, (hits) => links.remember(hits)) : undefined,
         email: internet.email ? (message, signal) => mail.send(message, signal) : undefined
+      },
+      // 이미지는 이 PC 의 Ollama 에만 보여 준다 (로컬 전용 원칙)
+      image: {
+        available: () => canSeeImages,
+        describe: (image, question, signal) => llm.describeImage(image, question, signal),
+        shrink: shrinkImage
       }
     })
   )
-  const llm = new OllamaClient({
-    baseUrl: config.llm.baseUrl,
-    model: config.llm.model,
-    temperature: config.llm.temperature,
-    numCtx: config.llm.numCtx,
-    maxResponseTokens: config.llm.maxResponseTokens,
-    think: config.llm.think
-  })
 
   const window = createWindow()
   const send = (channel: string, payload: AgentEvent | ApprovalRequest | UiCommand): void => {
@@ -308,6 +347,7 @@ function start(): void {
         home,
         userName,
         internet,
+        vision: canSeeImages,
         platform: process.platform,
         now: new Date()
       }),
@@ -320,7 +360,9 @@ function start(): void {
     // 보내 달라고 한 메일이 나가지 않았을 때, 계정이 없어서인지 가려 알려 주는 데 쓴다
     mailAccounts: () => mail.senders(),
     // 메일 글에 사용자를 부르는 호칭이 들어가는 것을 가려내는 데 쓴다
-    callName: () => callName(userName)
+    callName: () => callName(userName),
+    // 모델이 메모리에 남아 있는 동안(설정한 시간보다 1분 짧게 본다)에는 미리 깨우지 않는다
+    modelStaysLoadedMs: Math.max(keepAliveMs(config.llm.keepAlive) - 60_000, 0)
   })
 
   // 감자의 크기와 자리 (감자를 끌어서 옮기거나 메뉴에서 크기를 바꾸면 config.yaml 에 저장된다)
@@ -487,6 +529,7 @@ function start(): void {
       return view
     },
     openLink,
+    warmModel: config.llm.warmUp,
     placement,
     quit
   })

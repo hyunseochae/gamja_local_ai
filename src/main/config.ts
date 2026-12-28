@@ -116,7 +116,19 @@ export const ConfigSchema = z.object({
       numCtx: z.number().int().min(2048).max(262144).default(8192),
       maxResponseTokens: z.number().int().min(128).max(32768).default(2048),
       /** 생각(thinking) 기능을 켤지. 적지 않으면 모델의 기본값대로 (생각 기능이 없는 모델에는 적지 않는다) */
-      think: z.boolean().optional()
+      think: z.boolean().optional(),
+      /** 채팅을 열거나 글을 쓰기 시작하면 모델을 미리 메모리에 올려 둘지. 끄면 첫 답이 모델을 올리는 시간만큼 늦다 */
+      warmUp: z.boolean().default(true),
+      /**
+       * 마지막으로 쓴 뒤 모델을 메모리에 얼마나 남겨 둘지 ("30m" · "2h" · "90s", "-1" 은 끌 때까지).
+       * 적지 않으면 Ollama 의 기본값(5분)대로다. 길게 잡으면 쉬었다 하는 첫 답이 빨라지고, 그동안 모델이 메모리를 차지한다.
+       */
+      keepAlive: z
+        .string()
+        .regex(/^(-1|\d{1,5}[smh])$/, { message: '"30m" · "2h" · "90s" 처럼 적거나, 끌 때까지 남겨 두려면 "-1" 을 적으세요' })
+        .optional(),
+      /** 이미지를 볼 수 있는 모델인지. 적지 않으면 Ollama 에 물어본다 (볼 수 없는 모델에서는 이미지 설명 도구를 내놓지 않는다) */
+      vision: z.boolean().optional()
     })
     .prefault({}),
   security: z

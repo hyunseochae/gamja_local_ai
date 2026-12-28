@@ -9,7 +9,8 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { folderName } from '@shared/toolLabels'
 import { DAY_MS, formatDate, formatSize, formatWhen, startOfDay } from './fileFormat'
-import { isInside, type Guard, type GuardTicket, type OrganizePlan, type ToolTraits } from './guard'
+import { isInside, type Guard, type GuardTicket, type OrganizePlan, type ReadWalk, type ToolTraits } from './guard'
+import { describeImage, type ImageDependencies } from './imageTools'
 import { copyFile, fileInfo, readTextFile, searchFiles } from './readTools'
 import type { McpManager, ToolResult } from './mcpManager'
 
@@ -33,6 +34,8 @@ export interface ToolRuntime {
 
 interface BuiltinTool extends ToolDefinition {
   run(args: Readonly<Record<string, unknown>>, signal: AbortSignal): Promise<ToolResult>
+  /** 지금 쓸 수 있는 도구인가. 거짓이면 모델에게 보여 주지 않는다 (이미지를 볼 수 없는 모델에서의 describe_image) */
+  enabled?(): boolean
 }
 
 export interface BuiltinDependencies {
@@ -45,12 +48,22 @@ export interface BuiltinDependencies {
   outputDirectories?: readonly string[]
   /** 그 경로를 읽어도 되는가 (가드에게 묻는다). 없으면 모두 읽을 수 있다고 본다 — 가드가 이미 검증한 경로만 들어오므로 */
   canRead?: (target: string) => boolean
+  /** 폴더를 훑을 때 하위 항목마다 쓰는 읽기 판정 (Guard.readWalk). 없으면 항목마다 canRead 로 묻는다 */
+  readWalk?: (root: string) => ReadWalk | null
   /** 휴지통으로 보내기 (Electron shell.trashItem) */
   trash: (target: string) => Promise<void>
   /** 현재 시각 (테스트에서 바꿔 끼운다) */
   now?: () => Date
   /** 인터넷을 쓰는 도구의 실행부. 없는 것은 도구 목록에 넣지 않는다 (설정에서 끈 도구) */
   internet?: InternetRunners
+  /** 이미지를 보는 도구(describe_image)의 실행부. 없으면 도구 목록에 넣지 않는다 */
+  image?: ImageRunner
+}
+
+/** 이미지를 모델에게 보여 주는 일 (imageTools.ts). 이미지는 이 PC 의 Ollama 로만 간다 */
+export interface ImageRunner extends ImageDependencies {
+  /** 지금 모델이 이미지를 볼 수 있는가. 거짓인 동안에는 모델에게 이 도구를 보여 주지 않는다 */
+  available: () => boolean
 }
 
 /**
@@ -398,6 +411,36 @@ function createInternetTools(run: InternetRunners): BuiltinTool[] {
   return tools
 }
 
+/**
+ * 이미지 보기. 실행부가 주어졌을 때만 만들고, 지금 모델이 이미지를 볼 수 있을 때만 모델에게 보여 준다.
+ * 경로는 가드가 읽기 범위로 검사한다 (guard.ts 의 PATH_ARGUMENTS).
+ */
+function createImageTools(image: ImageRunner | undefined): BuiltinTool[] {
+  if (!image) return []
+  return [
+    {
+      name: 'describe_image',
+      source: 'builtin',
+      traits: { readOnly: true, destructive: false },
+      description:
+        '사진·그림 파일(jpg·png·gif·bmp·webp)을 직접 보고 무엇이 담겨 있는지 알려 준다. 이미지 파일이 어떤 파일인지, 안에 무엇이 있는지 · 뭐라고 적혀 있는지 물으면 쓴다.',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: '볼 이미지 파일의 절대 경로' },
+          question: { type: 'string', description: '사용자가 그 이미지에 대해 따로 물은 것. 예: "여기 적힌 전화번호가 뭐야?". 무엇이 담겼는지만 물었으면 넣지 않는다.' }
+        },
+        required: ['path']
+      },
+      enabled: () => image.available(),
+      run(args, signal) {
+        if (!image.available()) return Promise.resolve({ text: '지금 쓰는 모델은 이미지를 볼 수 없습니다. 파일 이름 · 크기 · 날짜만 알려 줄 수 있습니다 (get_file_info).', isError: true })
+        return describeImage(String(args.path ?? ''), typeof args.question === 'string' ? args.question : '', image, signal)
+      }
+    }
+  ]
+}
+
 export function createBuiltinTools(deps: BuiltinDependencies): BuiltinTool[] {
   const shellName = deps.platform === 'win32' ? 'Windows PowerShell' : 'sh'
   const now = deps.now ?? ((): Date => new Date())
@@ -420,9 +463,10 @@ export function createBuiltinTools(deps: BuiltinDependencies): BuiltinTool[] {
         required: ['path']
       },
       run(args) {
-        return readTextFile(String(args.path ?? ''), { head: args.head, tail: args.tail })
+        return readTextFile(String(args.path ?? ''), { head: args.head, tail: args.tail, canSeeImages: deps.image?.available() === true })
       }
     },
+    ...createImageTools(deps.image),
     {
       name: 'search_files',
       source: 'builtin',
@@ -446,6 +490,7 @@ export function createBuiltinTools(deps: BuiltinDependencies): BuiltinTool[] {
       run(args) {
         return searchFiles(String(args.path ?? ''), String(args.pattern ?? '*'), {
           canRead,
+          readWalk: deps.readWalk,
           now: now(),
           platform: deps.platform,
           home: deps.home,
@@ -615,7 +660,10 @@ export class ToolRegistry implements ToolRuntime {
         traits: tool.traits,
         source: tool.server
       }))
-    const builtins = [...this.builtins.values()].map(({ run: _run, ...definition }) => definition)
+    // 지금 쓸 수 없는 내장 도구는 보여 주지 않는다 (그래도 MCP 서버의 같은 이름 도구가 대신 나오지는 않는다)
+    const builtins = [...this.builtins.values()]
+      .filter((tool) => tool.enabled?.() !== false)
+      .map(({ run: _run, enabled: _enabled, ...definition }) => definition)
     return [...mcpTools, ...builtins]
   }
 
