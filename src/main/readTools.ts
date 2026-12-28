@@ -10,6 +10,9 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import type { DocumentReader } from './documentReader'
+import { DOCUMENT_EXTENSIONS, sniffDocument } from './documents/extract'
+import { DOCUMENT_LIMIT_BYTES } from './documents/types'
 import { formatDateTime, formatSize, formatWhen } from './fileFormat'
 import type { ReadWalk } from './guard'
 import { IMAGE_EXTENSIONS } from './imageTools'
@@ -21,6 +24,11 @@ const message = (error: unknown): string => (error instanceof Error ? error.mess
 
 /** 한 번에 읽는 최대 크기. 이보다 큰 파일은 앞(또는 뒤)부분만 읽는다. */
 export const READ_LIMIT_BYTES = 256 * 1024
+/**
+ * 문서(PDF · 한글 · 오피스)에서 한 번에 뽑아 오는 글자 수. 모델이 한 번에 받는 양(agent.ts 의 RESULT_LIMIT_FOR_MODEL)보다
+ * 넉넉하게 잡되, 긴 PDF 를 끝까지 풀지 않아도 되게 한다 (PDF 는 이만큼 모이면 그 쪽에서 멈춘다).
+ */
+export const DOCUMENT_READ_CHARS = 32 * 1024
 
 /** 글로 풀 수 있으면 문자열, 이진 파일이면 null. UTF-8 · UTF-16(BOM) · EUC-KR(옛 한글 메모장 파일)을 알아본다. */
 function decodeText(buffer: Buffer): string | null {
@@ -44,11 +52,67 @@ function lineCount(value: unknown): number | null {
   return typeof count === 'number' && Number.isFinite(count) && count >= 1 ? Math.min(Math.floor(count), 5000) : null
 }
 
-/** 텍스트 파일을 읽는다. head·tail 은 앞·뒤 N줄. */
+/**
+ * 문서 파일(PDF · 한글 · 워드 · 엑셀 · 파워포인트)에서 글을 뽑아 돌려준다.
+ * 확장자만 문서이고 속은 글인 파일(.doc 로 저장한 HTML 따위)이면 null — 부른 쪽이 글 파일로 읽는다.
+ */
+async function readDocumentFile(
+  file: string,
+  stat: fs.Stats,
+  lines: { head: number | null; tail: number | null },
+  reader: DocumentReader,
+  signal: AbortSignal
+): Promise<ToolResult | null> {
+  // 파일의 앞부분으로 정말 문서인지 본다 (확장자는 믿지 않는다)
+  const start = Buffer.alloc(Math.min(stat.size, 1024))
+  const handle = await fs.promises.open(file, 'r')
+  try {
+    await handle.read(start, 0, start.length, 0)
+  } finally {
+    await handle.close().catch(() => undefined)
+  }
+  if (sniffDocument(start) === null) return null
+
+  const name = path.basename(file)
+  if (stat.size > DOCUMENT_LIMIT_BYTES) {
+    return { text: `문서가 너무 커서 내용을 읽을 수 없습니다: ${name} (${formatSize(stat.size)}, ${formatSize(DOCUMENT_LIMIT_BYTES)}까지 읽을 수 있습니다)`, isError: true }
+  }
+  const outcome = await reader(file, { fromEnd: lines.tail !== null, maxChars: DOCUMENT_READ_CHARS }, signal)
+  signal.throwIfAborted()
+  if (!outcome.ok) return { text: `문서의 내용을 읽지 못했습니다: ${name} (${formatSize(stat.size)}). ${outcome.message}.`, isError: true }
+
+  const document = outcome.document
+  let text = document.text
+  if (text.trim() === '') {
+    return { text: `글이 들어 있지 않은 문서입니다: ${name} (${document.kind}, ${formatSize(stat.size)}). 그림이나 도형만 들어 있는 문서로 보입니다.`, isError: true }
+  }
+  const notes = [...document.facts]
+  if (document.chars !== null) {
+    notes.push(`글 ${document.chars.toLocaleString('ko-KR')}자`)
+    if (document.chars > text.length) notes.push(`그중 ${lines.tail !== null ? '끝' : '앞'}부분만 읽었습니다`)
+  }
+  notes.push(...document.notes)
+  const all = text.split('\n')
+  if (lines.head !== null && all.length > lines.head) {
+    text = all.slice(0, lines.head).join('\n')
+    notes.push(`앞 ${lines.head}줄`)
+  } else if (lines.tail !== null && all.length > lines.tail) {
+    text = all.slice(-lines.tail).join('\n')
+    notes.push(`뒤 ${lines.tail}줄`)
+  }
+  const header = `파일: ${file} (${document.kind}, ${formatSize(stat.size)}, 수정 ${formatDateTime(stat.mtime)}${notes.length > 0 ? ` · ${notes.join(' · ')}` : ''})`
+  return { text: `${header}\n아래는 문서에서 글만 뽑은 것입니다 (그림은 들어 있지 않습니다).\n\n${text}`, isError: false }
+}
+
+/** 파일의 내용을 읽는다 (글로 된 파일, 그리고 문서 읽기가 주어졌으면 PDF · 한글 · 오피스 문서). head·tail 은 앞·뒤 N줄. */
 export async function readTextFile(
   file: string,
-  /** canSeeImages: 이미지를 보는 도구(describe_image)를 지금 쓸 수 있다 — 이미지 파일을 만나면 그 도구를 쓰라고 알려 준다 */
-  options: { head?: unknown; tail?: unknown; canSeeImages?: boolean } = {}
+  /**
+   * canSeeImages: 이미지를 보는 도구(describe_image)를 지금 쓸 수 있다 — 이미지 파일을 만나면 그 도구를 쓰라고 알려 준다
+   * documents: 문서 파일에서 글을 뽑는 일꾼 (documentReader.ts). 없으면 문서 파일은 읽지 못한다고 답한다
+   */
+  options: { head?: unknown; tail?: unknown; canSeeImages?: boolean; documents?: DocumentReader } = {},
+  signal: AbortSignal = new AbortController().signal
 ): Promise<ToolResult> {
   const head = lineCount(options.head)
   const tail = head === null ? lineCount(options.tail) : null
@@ -57,6 +121,11 @@ export async function readTextFile(
     const stat = await fs.promises.stat(file)
     if (stat.isDirectory()) return { text: `폴더입니다. 안을 보려면 list_directory 를 쓰세요: ${file}`, isError: true }
     if (!stat.isFile()) return { text: `읽을 수 있는 파일이 아닙니다: ${file}`, isError: true }
+
+    if (options.documents && DOCUMENT_EXTENSIONS.has(path.extname(file).toLowerCase())) {
+      const document = await readDocumentFile(file, stat, { head, tail }, options.documents, signal)
+      if (document !== null) return document
+    }
 
     const length = Math.min(stat.size, READ_LIMIT_BYTES)
     // 뒤에서부터 읽어 달라고 하면 파일의 끝부분을 읽는다
@@ -75,7 +144,9 @@ export async function readTextFile(
         return { text: `이미지 파일입니다: ${path.basename(file)} (${formatSize(stat.size)}). 무엇이 담겨 있는지 보려면 describe_image 를 쓰세요.`, isError: true }
       }
       return {
-        text: `글로 된 파일이 아니라서 내용을 읽을 수 없습니다: ${path.basename(file)} (${extension}, ${formatSize(stat.size)}). 읽을 수 있는 것은 txt·md·csv·json·코드 같은 텍스트 파일입니다.`,
+        text: `글로 된 파일이 아니라서 내용을 읽을 수 없습니다: ${path.basename(file)} (${extension}, ${formatSize(stat.size)}). 읽을 수 있는 것은 txt·md·csv·json·코드 같은 텍스트 파일${
+          options.documents ? '과 PDF · 한글(hwp · hwpx) · 워드(docx) · 엑셀(xlsx) · 파워포인트(pptx) 문서' : ''
+        }입니다.`,
         isError: true
       }
     }
@@ -95,6 +166,8 @@ export async function readTextFile(
     const header = `파일: ${file} (${formatSize(stat.size)}, 수정 ${formatDateTime(stat.mtime)}${notes.length > 0 ? ` · ${notes.join(' · ')}` : ''})`
     return { text: `${header}\n\n${text === '' ? '(빈 파일)' : text}`, isError: false }
   } catch (error) {
+    // 사용자가 멈춘 것은 오류 글로 바꾸지 않고 그대로 올린다
+    if (signal.aborted) throw error
     return { text: `파일을 읽을 수 없습니다: ${message(error)}`, isError: true }
   } finally {
     await handle?.close().catch(() => undefined)

@@ -13,7 +13,7 @@ import { buildApprovalRequest } from './approvalView'
 import type { AuditLog } from './audit'
 import { groundToolCall } from './grounding'
 import type { Guard, ToolCall } from './guard'
-import type { LlmClient, LlmMessage, LlmTool, LlmToolCall } from './llm'
+import type { LlmChunk, LlmClient, LlmMessage, LlmTool, LlmToolCall } from './llm'
 import { PoliteStream } from './politeness'
 import type { ToolRuntime } from './tools'
 
@@ -45,6 +45,12 @@ export interface AgentOptions {
    * 주지 않으면 4분 (Ollama 의 기본값 5분보다 조금 짧게).
    */
   modelStaysLoadedMs?: number
+  /**
+   * 모델이 한 번에 볼 수 있는 토큰 수(llm.numCtx)와 답 한 번의 상한(llm.maxResponseTokens).
+   * 주면 답을 쓸 자리가 남도록 대화 기록을 덜어 낸다 (LLM 이 토큰 수를 알려 줄 때). 주지 않으면 글자 수(historyCharBudget)만 본다.
+   */
+  contextTokens?: number
+  maxResponseTokens?: number
 }
 
 /** 모델에게 돌려주는 도구 결과의 최대 길이 */
@@ -136,6 +142,10 @@ const EMPTY_ANSWER_MESSAGE = `${'(자동 안내)'} 방금 도구 결과를 받�
  * 실측(gemma4:e4b, Mac): 폴더를 말하지 않은 "대학교가 포함된 파일 찾아줘" · "성적증명서 파일 찾아줘" 에 프롬프트로 "되묻지 말고 홈 폴더에서 찾아" 라고
  * 일러도 9번 중 7번 "어떤 폴더에서 찾으면 될까요? … 없으시면 홈 폴더 전체에서 검색하겠습니다" 하고 멈췄다.
  * 무엇을 찾는지부터 모르는 답("어떤 파일을 찾으시나요?")은 사용자가 답해야 하므로 아니다.
+ *
+ * 파일을 읽어 달라는 말에 그 파일의 경로를 되묻는 답도 여기에 든다 (ASKS_FOR_FILE_PATH).
+ * 실측(gemma4:e4b, Windows): 폴더를 말하지 않은 "업무보고서 한글파일 읽어줘" · "발표자료.pptx 는 몇 장이고 무슨 내용이야?" ·
+ * "회의메모.txt 읽어줘" 에 21번 중 13번, 찾지 않고 "정확한 경로를 알려주시겠어요?" · "어떤 폴더에 있는 파일인지 알려주시겠어요?" 하고 멈췄다.
  */
 export function asksWhereToLook(content: string): boolean {
   const sentences = content.split(/(?<=[.!?。？])\s+|\n+/).filter((sentence) => sentence.trim() !== '')
@@ -145,8 +155,74 @@ export function asksWhereToLook(content: string): boolean {
       /[?？]|(알려|말씀해|지정해|정해)\s?(주|줘)/.test(sentence) &&
       (/(어느|어떤|무슨)\s?(폴더|경로|위치|곳|디렉터리|디렉토리|드라이브)[^?!\n]{0,60}(찾|검색|있는지|있나요|있을까요)/.test(sentence) ||
         /어디(에서|서|에|를)?\s?[^?!\n]{0,12}(찾아|찾으면|찾을까|검색)/.test(sentence) ||
-        /어디(에|에서)?\s?(있는지|있을지|저장되어\s?있는지|두셨는지)[^?!\n]{0,20}(알려|말씀해|기억|짐작|아시|알고)/.test(sentence))
-  ) || sentences.some((sentence) => WILL_SEARCH_HOME_IF_NOT_TOLD.test(sentence) || OFFERS_TO_SEARCH_EVERYWHERE.test(sentence))
+        /어디(에|에서)?\s?(있는지|있을지|저장되어\s?있는지|두셨는지)[^?!\n]{0,20}(알려|말씀해|기억|짐작|아시|알고|알\s?수\s?있을까요)/.test(sentence))
+  ) || sentences.some((sentence) => WILL_SEARCH_HOME_IF_NOT_TOLD.test(sentence) || OFFERS_TO_SEARCH_EVERYWHERE.test(sentence) || asksForFilePath(sentence))
+}
+
+/** 새 파일을 둘 곳 · 옮길 곳을 말하는 문장 ("저장할 폴더" · "어디로 옮길지"). "저장된 폴더"(파일이 있는 곳)는 아니다 */
+const PLACE_TO_PUT = /(저장할|저장하|저장해|만들|생성|옮기|옮길|이동|복사|정리|보관할|넣을|넣어)/
+
+/**
+ * 읽을 파일이 어디 있는지(경로 · 위치)를 알려 달라는 문장인가. 새 파일을 어디에 만들지 · 어디로 옮길지 묻는 말은 아니다.
+ *  - "…파일의 정확한 경로를 알려주시겠어요?" · "파일 경로를 말씀해주시거나 …" · "정확한 위치를 알려주시면 내용을 확인해 드릴게요."
+ *  - "어떤 폴더에 있는 '발표자료.pptx' 파일인지 알려주시겠어요?" · "어떤 폴더에 있는 … 파일을 말씀하시는 건가요?"
+ *  - "먼저 해당 파일의 정확한 경로를 알아야 해요." · "그 파일이 어디에 있는지 알려주셔야 해요."
+ */
+function asksForFilePath(sentence: string): boolean {
+  if (PLACE_TO_PUT.test(sentence)) return false
+  return (
+    /(경로|위치)[를을]?\s?(먼저\s?|정확히\s?)?(알려|말씀해)\s?(주|줘)/.test(sentence) ||
+    /(어느|어떤|무슨)\s?(폴더|경로|위치|곳)에\s?있는[^?!\n]{0,60}(인지|말씀하시는|건가요|인가요)/.test(sentence) ||
+    /(경로|위치|어디에?\s?있는지)[를을]?\s?(먼저\s?)?(알아야|알려\s?주셔야|말씀해\s?주셔야)/.test(sentence)
+  )
+}
+
+/**
+ * 답변이 읽을 파일의 이름이나 있는 곳을 알려 달라고 하는가. 사용자가 파일의 내용을 물었을 때만 본다 (asksAboutContent).
+ * 실측(gemma4:e4b, Windows): "견적서 엑셀 파일에서 합계가 얼마야?" · "입학안내 pdf 요약해줘" · "발표자료 피피티 몇 장이야?" 처럼
+ * 확장자 없이 "이름 + 종류"로 부른 파일에는 12번 중 11번, 찾지 않고 "파일 경로를 말씀해주시거나, 파일 이름이라도 알려주시면 제가 찾아볼게요" ·
+ * "파일의 위치나 이름을 알려주시면 확인해 드릴게요" 하고 멈췄다 — 이름이 될 낱말(견적서 · 입학안내 · 발표자료)은 이미 들었는데도.
+ */
+export function asksForFileDetails(content: string): boolean {
+  return content
+    .split(/(?<=[.!?。？])\s+|\n+/)
+    .some((sentence) => !PLACE_TO_PUT.test(sentence) && /(경로|위치|폴더|이름|단어|글자)[^.?!\n]{0,30}(알려|말씀해)\s?(주|줘)/.test(sentence))
+}
+
+/**
+ * 답변이 파일을 읽지 않고, 읽어도 되는지 묻는가 ("제가 이 파일의 내용을 읽어 드릴까요?").
+ * 실측(gemma4:e4b, Windows): "프로젝트 계획서.hwpx 는 어떤 파일이야?" 에 3번 중 1번, 이름만 보고 "한글 형식의 문서 파일이에요.
+ * 제가 이 파일의 내용을 읽어 드릴까요?" 하고 끝냈다. 읽는 일은 허락이 필요 없으므로 바로 찾아 읽으면 된다.
+ */
+export function offersToRead(content: string): boolean {
+  return /(읽어|요약해|확인해|열어)\s?(드릴까요|볼까요)\s*[?？]/.test(content)
+}
+
+/** 파일의 종류 · 가리키는 말처럼, 이름이 될 수 없는 낱말 */
+const NOT_A_FILE_NAME =
+  /^(그|이|저|그거|이거|저거|그것|이것|저것|아까|방금|다시|좀|제발|한글|한글파일|엑셀|엑셀파일|워드|워드파일|pdf|피디에프|ppt|피피티|파워포인트|hwp|hwpx|docx|xlsx|pptx|txt|텍스트|문서|파일|폴더|사진|그림|이미지|내용|요약|전체|전부|안|속)$/i
+/** 해 달라는 말 · 묻는 말 */
+const REQUEST_WORD =
+  /^((읽어|요약해|요약|알려|정리해|보여|설명해|번역해|찾아|말해|열어|확인해|해)(줘|줘요|주세요|줄래|줄래요|봐|봐줘|볼래)?|뭐|뭐야|뭔데|뭐라고|무슨|어떤|어느|몇|얼마|얼마야|언제|누가|왜|어때|있어|있니|내용이야|내용인지|파일이야|파일인지)$/
+
+/**
+ * 사용자의 말에 파일 이름으로 쓸 만한 낱말이 있는가 ("견적서 엑셀 파일에서 합계가 얼마야?" 의 견적서).
+ * "한글파일 읽어줘" · "그 파일 요약해줘" 에는 없다 — 이런 말에 어떤 파일인지 되묻는 것은 맞는 답이라 떠밀지 않는다.
+ * 실측(gemma4:e4b): 이름 없는 말까지 떠밀었더니 6번 중 1번, 답에 "제가 search_files 를 실행할 수 없습니다" 가 나왔다.
+ */
+export function namesAFile(userText: string): boolean {
+  return userText
+    .split(/[\s,?!.~"'“”‘’()]+/)
+    .map((word) => word.replace(/(이라는|라는|에서|에게|한테|으로|이랑|은|는|이|가|을|를|에|의|도|만|로|랑)$/, ''))
+    .some((word) => word.length >= 2 && !NOT_A_FILE_NAME.test(word) && !REQUEST_WORD.test(word))
+}
+
+/**
+ * 사용자가 파일의 내용을 묻는가 (읽어 줘 · 요약해 줘 · 무슨 내용이야 · 어떤 파일이야 · 몇 장이야).
+ * 어디 있는지 찾아 달라고만 한 말("성적증명서 파일 찾아줘" · "취준 폴더 어디 있어?")은 아니다.
+ */
+export function asksAboutContent(userText: string): boolean {
+  return /(읽어|요약|내용|무슨|뭐라고|뭐라\s?(적|써|쓰)|어떤\s?(파일|문서|글|사진|그림)|몇\s?(장|쪽|페이지)|얼마|적혀|써\s?있|쓰여|번역|설명해)/.test(userText)
 }
 
 /**
@@ -158,9 +234,23 @@ const WILL_SEARCH_HOME_IF_NOT_TOLD = /(않으시면|않으면|없으시면|없�
 /** "아니면 그냥 전체에서 검색해 드릴까요?" — 전체에서 찾아도 되는지 묻는 말. 묻지 않고 찾으면 된다 ("코딩 테스트 폴더 찾아줘" 에 실제로 한 답) */
 const OFFERS_TO_SEARCH_EVERYWHERE = /전체에서[^.?!\n]{0,14}(찾|검색)[^.?!\n]{0,12}까요\s*[?？]/
 
-/** 어느 폴더에서 찾을지 되묻는 모델에게 건네는 말 */
-const searchNudgeMessage = (root: string): string =>
-  `${'(자동 안내)'} 어느 폴더인지는 되묻지 않습니다. 사용자가 폴더를 말하지 않았으면 홈 폴더 아래 전체에서 찾습니다. 지금 search_files 를 path 는 "${root}", pattern 은 사용자가 찾는 이름에 들어 있을 글자만 적어서 호출하고, 찾은 결과를 사용자에게 알려 주세요.`
+/**
+ * 어느 폴더에서 찾을지 되묻는 모델에게 건네는 말.
+ * @param content 사용자가 파일의 내용을 물었다 — 찾기에서 멈추지 않고 읽어서 답하게 한다
+ */
+const searchNudgeMessage = (root: string, content = false): string =>
+  content
+    ? `${'(자동 안내)'} 파일의 경로나 이름은 되묻지 않습니다. 사용자가 한 말에서 파일 이름이 될 낱말을 골라(예: "견적서 엑셀 파일에서 합계가 얼마야?" → 견적서), 지금 search_files 를 path 는 "${root}", pattern 은 그 낱말로 호출하세요. 찾은 파일을 바로 이어서 read_text_file 로 읽은 다음(사진이면 describe_image), 읽은 내용으로 사용자의 물음에 답하세요. 이름이 될 낱말이 하나도 없을 때만 어떤 파일인지 물어보세요.`
+    : `${'(자동 안내)'} 어느 폴더인지는 되묻지 않습니다. 사용자가 폴더를 말하지 않았으면 홈 폴더 아래 전체에서 찾습니다. 지금 search_files 를 path 는 "${root}", pattern 은 사용자가 찾는 이름에 들어 있을 글자만 적어서 호출하고, 찾은 결과를 사용자에게 알려 주세요.`
+
+/**
+ * 내용을 물은 파일을 찾기만 하고 멈춘 모델에게 건네는 말.
+ * 실측(gemma4:e4b, Windows): "회의록.docx 요약해줘" 에 3번 중 3번, 찾은 경로만 알려 주고 "이 파일을 요약해 드릴까요?" 하고 끝냈다.
+ */
+const READ_FOUND_MESSAGE = `${'(자동 안내)'} 사용자는 그 파일의 내용을 물었습니다. 읽어도 되는지 되묻지 말고, 위에서 찾은 것 가운데 사용자가 말한 파일을 지금 read_text_file 로 읽으세요(사진이면 describe_image). 그런 다음 읽은 내용으로 사용자의 물음에 답하세요.`
+
+/** 파일의 내용을 가져오는 도구 */
+const READS_CONTENT: ReadonlySet<string> = new Set(['read_text_file', 'read_multiple_files', 'describe_image'])
 
 const TEXT_CALL_NUDGE_MESSAGE =
   '(자동 안내) 방금 글로 적은 도구 호출은 실행되지 않았습니다. 아직 아무것도 바뀌지 않았습니다. 호출문을 글로 적지 말고, 지금 실제로 그 도구들을 호출하세요.'
@@ -179,6 +269,8 @@ export function isRepeating(content: string): boolean {
 
 /** 응답이 길이 상한에 걸리거나 같은 말을 되풀이해서 도중에 끊었다 */
 class ResponseCutError extends Error {}
+/** 대화가 길어 답을 쓸 자리가 모자랐고, 앞의 대화를 덜어 내고 다시 물어도(또는 더 덜어 낼 것이 없어서) 답이 끊겼다 */
+class ContextFullError extends Error {}
 
 /**
  * 한 응답 안에서 읽기 도구 뒤에 따라온 쓰기 호출에 돌려주는 말.
@@ -482,6 +574,28 @@ export function extractInlineToolCalls(content: string): { calls: LlmToolCall[];
  */
 const MODEL_STAYS_LOADED_MS = 4 * 60 * 1000
 
+/**
+ * 답을 쓸 자리로 남겨 두는 토큰: 컨텍스트의 15%, 적어도 1,024 (답 한 번의 상한 maxResponseTokens 를 넘지는 않는다).
+ * num_ctx 8192 면 1,229토큰 — 한글로 2,700자쯤이다. 감자의 답은 대개 이보다 짧다.
+ */
+const RESPONSE_RESERVE_SHARE = 0.15
+const RESPONSE_RESERVE_MIN = 1024
+/**
+ * 글자 수로 토큰 수를 가늠할 때의 비율. 실측(gemma4:e4b): 한글 글 0.45 · 경로가 든 파일 목록 0.55 · 영어 0.25 토큰/글자.
+ * 틀려도 자리가 남는 쪽으로 틀리게, 늘어난 글은 넉넉히 치고 덜어 낸 글은 박하게 친다. 요청마다 실제 수로 다시 맞춘다.
+ */
+const TOKENS_PER_ADDED_CHAR = 0.6
+const TOKENS_PER_REMOVED_CHAR = 0.3
+/** 답이 이만큼(상한 대비)도 못 채우고 길이로 끊겼으면, 답이 길어서가 아니라 답을 쓸 자리가 모자랐던 것이다 */
+const STARVED_SHARE = 0.9
+/** 자리가 모자랄 때, 가장 최근 것이 아닌 도구 결과는 이 글자 수까지만 남긴다 */
+const OLD_RESULT_LIMIT = 1000
+
+/** 대화 기록의 글자 수 (도구 호출의 인자도 센다) */
+function charsOf(messages: readonly LlmMessage[]): number {
+  return messages.reduce((sum, item) => sum + item.content.length + (item.tool_calls ? JSON.stringify(item.tool_calls).length : 0), 0)
+}
+
 /** 멈추기 신호가 오면 끝나는 약속 (기다리던 일을 그만 기다리게 하는 데 쓴다) */
 function aborted(signal: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
@@ -505,6 +619,8 @@ export class Agent {
   private modelUsedAt = 0
   /** 모델을 미리 깨우는 중이면 그 일 */
   private warming: Promise<void> | null = null
+  /** 지난 요청에서 잰 것: 보낸 글(시스템 프롬프트 + 대화 기록)의 글자 수와, 그 요청의 실제 프롬프트 토큰 수 */
+  private measured: { promptTokens: number; chars: number } | null = null
 
   constructor(private readonly options: AgentOptions) {}
 
@@ -619,6 +735,12 @@ export class Agent {
       /** 어느 폴더에서 찾을지 되묻는 답 · 도구 결과 뒤의 빈 답은 한 번씩만 떠민다 */
       let searchNudged = false
       let emptyNudged = false
+      /** 이 실행에서 파일을 찾아냈는가 / 무언가를 읽었는가 / 찾고도 읽지 않은 답을 이미 떠밀었는가 */
+      let foundFiles = false
+      let readSomething = false
+      let readNudged = false
+      /** 사용자가 파일의 내용을 물었다 (찾기만 하고 멈추면 안 된다) */
+      const wantsContent = asksAboutContent(userText)
       /** 바로 앞에서 도구 결과를 모델에게 돌려주었다 */
       let afterTools = false
       const { searchRoot } = this.options
@@ -633,18 +755,16 @@ export class Agent {
         signal.throwIfAborted()
         emit({ type: 'status', runId, text: '생각하는 중...' })
 
-        const messageId = `${runId}:m${iteration}`
+        let messageId = `${runId}:m${iteration}`
         /** 모델이 보낸 그대로 */
         let raw = ''
         /** 화면과 대화 기록에 남는 글: 반말 어미를 존댓말로 다듬은 것 (politeness.ts) */
         let content = ''
         let started = false
         let cut = false
+        /** 답이 길어서가 아니라, 대화가 길어 답을 쓸 자리가 모자라서 끊겼다 */
+        let starved = false
         const requested: LlmToolCall[] = []
-        // 파일 내용을 그대로 옮겨 적은 문장은 다듬지 않는다
-        const polite = new PoliteStream({
-          isVerbatim: (sentence) => this.history.some((item) => item.role === 'tool' && item.content.includes(sentence))
-        })
         const show = (text: string): void => {
           if (text === '') return
           if (!started) {
@@ -655,26 +775,53 @@ export class Agent {
           content += text
           emit({ type: 'token', runId, messageId, text })
         }
-        for await (const chunk of llm.chat(this.contextMessages(), llmTools, signal)) {
-          signal.throwIfAborted()
-          if (chunk.truncated) cut = true
-          if (chunk.content) {
-            raw += chunk.content
-            show(polite.push(chunk.content))
-            if (isRepeating(raw)) {
-              cut = true
-              break
+        for (let attempt = 0; ; attempt++) {
+          // 파일 내용을 그대로 옮겨 적은 문장은 다듬지 않는다
+          const polite = new PoliteStream({
+            isVerbatim: (sentence) => this.history.some((item) => item.role === 'tool' && item.content.includes(sentence))
+          })
+          const sent = this.contextMessages()
+          let usage: LlmChunk['usage']
+          let repeated = false
+          for await (const chunk of llm.chat(sent, llmTools, signal)) {
+            signal.throwIfAborted()
+            if (chunk.usage) usage = chunk.usage
+            if (chunk.truncated) cut = true
+            if (chunk.content) {
+              raw += chunk.content
+              show(polite.push(chunk.content))
+              if (isRepeating(raw)) {
+                cut = true
+                repeated = true
+                break
+              }
             }
+            if (chunk.toolCalls) requested.push(...chunk.toolCalls)
           }
-          if (chunk.toolCalls) requested.push(...chunk.toolCalls)
+          signal.throwIfAborted()
+          show(polite.flush())
+          // 방금 보낸 글이 실제로 몇 토큰이었는지 적어 둔다 (다음에 보낼 글의 크기를 가늠하는 데 쓴다)
+          if (usage && usage.promptTokens > 0 && generation === this.generation) this.measured = { promptTokens: usage.promptTokens, chars: charsOf(sent) }
+
+          const { maxResponseTokens } = this.options
+          starved = cut && !repeated && usage !== undefined && maxResponseTokens !== undefined && usage.outputTokens < maxResponseTokens * STARVED_SHARE
+          // 자리가 모자라 끊겼으면 앞의 대화를 덜어 내고 한 번만 다시 묻는다. 덜어 낼 것이 없으면 그만둔다
+          if (!starved || attempt > 0 || generation !== this.generation || !this.makeRoom()) break
+          // 쓰다 만 글은 화면에서 걷어 낸다
+          if (started) emit({ type: 'assistant-replace', runId, messageId, text: '' })
+          emit({ type: 'status', runId, text: '생각하는 중...' })
+          messageId = `${runId}:m${iteration}r`
+          raw = ''
+          content = ''
+          started = false
+          cut = false
+          requested.length = 0
         }
-        signal.throwIfAborted()
-        show(polite.flush())
 
         if (cut) {
           // 끊긴 응답은 앞부분만 기록에 남긴다. (전부 남기면 다음 대화까지 같은 말을 따라 한다)
           remember({ role: 'assistant', content: clip(content, 600) })
-          throw new ResponseCutError()
+          throw starved ? new ContextFullError() : new ResponseCutError()
         }
 
         // 모델이 본문에 적어 넣은 도구 호출: 호출로 읽고, 그 글은 화면과 기록에서 걷어 낸다
@@ -722,11 +869,27 @@ export class Agent {
           }
           // 파일을 찾지 않고 어느 폴더에서 찾을지 되묻는다면: 홈 폴더 아래 전체에서 찾게 떠민다 (아직 아무 도구도 쓰지 않았을 때만).
           // 되묻는 말은 화면에서 걷어 낸다: 대답을 기다리지 않고 바로 찾으므로, 남겨 두면 묻고서 제멋대로 한 것처럼 보인다.
-          if (!searchNudged && searchRoot && callCount === 0 && nudges < MAX_NUDGES && tools.traitsOf('search_files') && asksWhereToLook(content)) {
+          // 내용을 물은 파일이면, 이름이나 있는 곳을 알려 달라는 말도 같은 되물음이다 (이름이 될 낱말은 사용자의 말에서 모델이 고른다).
+          if (
+            !searchNudged &&
+            searchRoot &&
+            callCount === 0 &&
+            nudges < MAX_NUDGES &&
+            tools.traitsOf('search_files') &&
+            (asksWhereToLook(content) || (wantsContent && namesAFile(userText) && (asksForFileDetails(content) || offersToRead(content))))
+          ) {
             searchNudged = true
             nudges++
             retract('')
-            remember({ role: 'user', content: searchNudgeMessage(searchRoot) })
+            remember({ role: 'user', content: searchNudgeMessage(searchRoot, wantsContent) })
+            continue
+          }
+          // 내용을 물은 파일을 찾기만 하고 멈췄다면 (경로만 알려 주거나 "읽어 드릴까요?" 하고 되묻는다): 읽어서 답하게 한 번 떠민다.
+          if (!readNudged && wantsContent && foundFiles && !readSomething && nudges < MAX_NUDGES && tools.traitsOf('read_text_file') && (endsWithQuestion(content) || /찾았/.test(content))) {
+            readNudged = true
+            nudges++
+            retract('')
+            remember({ role: 'user', content: READ_FOUND_MESSAGE })
             continue
           }
           // 미뤄 둔 쓰기를 다시 부르지 않고 끝내려 한다면 (하지도 않은 일을 했다고 말하게 된다) 한 번 떠민다.
@@ -789,6 +952,8 @@ export class Agent {
           }
           const result = await this.handleToolCall(runId, `${runId}:t${callCount++}`, call, signal)
           remember({ role: 'tool', content: result, tool_name: call.name })
+          if (call.name === 'search_files' && result.includes('[FILE] ')) foundFiles = true
+          if (READS_CONTENT.has(call.name)) readSomething = true
           if (call.name === 'send_email') {
             if (/^\[(오류|차단됨|거절됨)\]/.test(result)) mailRefused = true
             else {
@@ -840,6 +1005,9 @@ export class Agent {
     } catch (error) {
       if (signal.aborted) {
         reason = 'aborted'
+      } else if (error instanceof ContextFullError) {
+        reason = 'max-iterations'
+        message = '한 번에 다루기에는 내용이 너무 많아서 답을 끝까지 쓰지 못했어요. 감자 메뉴에서 "새 대화 시작"을 누른 뒤, 조금 나눠서 다시 물어봐 주세요.'
       } else if (error instanceof ResponseCutError) {
         reason = 'max-iterations'
         message = '답이 너무 길어져서 여기서 끊었어요. "오늘 받은 것만", "PDF만" 처럼 조금 좁혀서 다시 말해 주세요.'
@@ -954,17 +1122,102 @@ export class Agent {
     }
   }
 
-  /** 시스템 프롬프트 + 대화 기록. 예산을 넘으면 가장 오래된 대화(사용자 발화 단위)부터 버린다. */
+  /**
+   * 시스템 프롬프트 + 대화 기록. 넘치면 가장 오래된 대화(사용자 발화 단위)부터 버린다.
+   *
+   * 넘친다는 것은 둘 가운데 하나다:
+   *  - 대화 기록의 글자 수가 historyCharBudget 을 넘는다 (토큰 수를 아직 모를 때의 기준)
+   *  - 이 글을 보내면 모델이 답을 쓸 자리(responseReserve)가 남지 않는다 — 지난 요청의 실제 토큰 수로 가늠한다
+   *
+   * 실측(2026-12-28, gemma4:e4b, num_ctx 8192): 글자 수만 보던 때에는 대화가 길어지자 보내는 글이 8,128~8,180토큰이
+   * 되어 답을 쓸 자리가 11~64토큰밖에 남지 않았고, 답이 한두 문장에서 잘린 채 "답이 너무 길어져서 끊었어요" 가 나갔다.
+   * 글자 수 기준(numCtx × 1.25자 ≈ 4,300토큰)에 시스템 프롬프트와 도구 목록(약 3,850토큰)을 더하면 컨텍스트가 꽉 찬다.
+   */
   private contextMessages(): LlmMessage[] {
-    const size = (messages: LlmMessage[]): number =>
-      messages.reduce((sum, item) => sum + item.content.length + (item.tool_calls ? JSON.stringify(item.tool_calls).length : 0), 0)
-
-    while (size(this.history) > this.options.historyCharBudget) {
+    const system = this.options.systemPrompt()
+    const overflows = (): boolean => {
+      const chars = charsOf(this.history)
+      if (chars > this.options.historyCharBudget) return true
+      const limit = this.promptTokenLimit()
+      const estimate = this.estimatePromptTokens(system.length + chars)
+      return limit !== null && estimate !== null && estimate > limit
+    }
+    while (overflows()) {
       const nextTurn = this.history.findIndex((item, index) => index > 0 && item.role === 'user')
       if (nextTurn === -1) break
       this.history = this.history.slice(nextTurn)
     }
-    return [{ role: 'system', content: this.options.systemPrompt() }, ...this.history]
+    // 지금 하고 있는 일만 남았는데도 넘친다(도구 결과가 여럿 쌓였다): 앞서 본 도구 결과를 줄인다
+    if (overflows()) this.clipOldToolResults()
+    return [{ role: 'system', content: system }, ...this.history]
+  }
+
+  /** 보내는 글이 이 토큰 수를 넘으면 답을 쓸 자리가 모자란다. 컨텍스트 크기를 모르면 null */
+  private promptTokenLimit(): number | null {
+    const { contextTokens, maxResponseTokens } = this.options
+    if (!contextTokens) return null
+    const usual = Math.min(maxResponseTokens ?? Infinity, Math.max(RESPONSE_RESERVE_MIN, Math.round(contextTokens * RESPONSE_RESERVE_SHARE)))
+    // 인터넷에서 찾아 온 것으로 하는 답은 길어져도 된다(사용자의 말): 답 한 번의 상한만큼 자리를 통째로 남긴다.
+    // 그만큼 앞의 대화를 더 덜어 내지만, 컨텍스트의 절반 넘게 비워 두지는 않는다.
+    const reserve = maxResponseTokens !== undefined && this.answeringFromInternet() ? Math.max(usual, Math.min(maxResponseTokens, Math.floor(contextTokens / 2))) : usual
+    return contextTokens - reserve
+  }
+
+  /** 지금 하고 있는 일(마지막으로 사용자가 한 말부터)에서 인터넷 도구(검색 · 날씨)의 결과를 받았는가 */
+  private answeringFromInternet(): boolean {
+    for (let index = this.history.length - 1; index >= 0; index--) {
+      const item = this.history[index]
+      if (item.role === 'tool' && item.tool_name !== undefined && ONLINE_READS.has(item.tool_name)) return true
+      if (item.role === 'user' && !item.content.startsWith(AUTO_NOTE)) return false
+    }
+    return false
+  }
+
+  /**
+   * 글자 수가 chars 인 글(시스템 프롬프트 + 대화 기록)을 보내면 몇 토큰쯤 될지 가늠한다. 아직 잰 적이 없으면 null.
+   * 지난 요청의 실제 토큰 수에서, 그 뒤로 늘거나 준 글자 수만큼 더하고 뺀다. 도구 목록은 요청마다 같아서 따로 세지 않는다.
+   */
+  private estimatePromptTokens(chars: number): number | null {
+    if (!this.measured) return null
+    const delta = chars - this.measured.chars
+    return this.measured.promptTokens + delta * (delta >= 0 ? TOKENS_PER_ADDED_CHAR : TOKENS_PER_REMOVED_CHAR)
+  }
+
+  /** 가장 최근 것을 뺀 도구 결과를 짧게 줄인다 (이미 답에 쓴 결과다). 줄인 것이 있으면 참 */
+  private clipOldToolResults(): boolean {
+    let latest = -1
+    for (let index = this.history.length - 1; index >= 0; index--) {
+      if (this.history[index].role === 'tool') {
+        latest = index
+        break
+      }
+    }
+    let changed = false
+    this.history = this.history.map((item, index) => {
+      if (item.role !== 'tool' || index === latest || item.content.length <= OLD_RESULT_LIMIT) return item
+      changed = true
+      return { ...item, content: `${item.content.slice(0, OLD_RESULT_LIMIT)}\n… (앞에서 본 결과라 여기까지만 남겼습니다)` }
+    })
+    return changed
+  }
+
+  /**
+   * 답을 쓸 자리가 모자라 답이 끊겼을 때: 지금 하고 있는 일(마지막으로 사용자가 한 말부터)만 남기고 앞의 대화를 덜어 낸다.
+   * 덜어 낸 것이 있으면 참 — 없으면 더 줄일 길이 없다.
+   */
+  private makeRoom(): boolean {
+    const before = charsOf(this.history)
+    let current = -1
+    for (let index = this.history.length - 1; index >= 0; index--) {
+      const item = this.history[index]
+      if (item.role === 'user' && !item.content.startsWith(AUTO_NOTE)) {
+        current = index
+        break
+      }
+    }
+    if (current > 0) this.history = this.history.slice(current)
+    this.clipOldToolResults()
+    return charsOf(this.history) < before
   }
 
   /** 중단·오류로 도구 결과가 빠진 호출이 있으면 채워 넣어, 다음 대화에서 기록이 어긋나지 않게 한다. */

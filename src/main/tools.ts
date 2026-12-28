@@ -10,6 +10,7 @@ import path from 'node:path'
 import { folderName } from '@shared/toolLabels'
 import { DAY_MS, formatDate, formatSize, formatWhen, startOfDay } from './fileFormat'
 import { isInside, type Guard, type GuardTicket, type OrganizePlan, type ReadWalk, type ToolTraits } from './guard'
+import type { DocumentReader } from './documentReader'
 import { describeImage, type ImageDependencies } from './imageTools'
 import { copyFile, fileInfo, readTextFile, searchFiles } from './readTools'
 import type { McpManager, ToolResult } from './mcpManager'
@@ -58,6 +59,8 @@ export interface BuiltinDependencies {
   internet?: InternetRunners
   /** 이미지를 보는 도구(describe_image)의 실행부. 없으면 도구 목록에 넣지 않는다 */
   image?: ImageRunner
+  /** 문서 파일(PDF · 한글 · 오피스)에서 글을 뽑는 일꾼 (documentReader.ts). 없으면 read_text_file 은 글로 된 파일만 읽는다 */
+  documents?: DocumentReader
 }
 
 /** 이미지를 모델에게 보여 주는 일 (imageTools.ts). 이미지는 이 PC 의 Ollama 로만 간다 */
@@ -451,8 +454,9 @@ export function createBuiltinTools(deps: BuiltinDependencies): BuiltinTool[] {
       name: 'read_text_file',
       source: 'builtin',
       traits: { readOnly: true, destructive: false },
-      description:
-        '글로 된 파일(txt·md·csv·json·코드 등)의 내용을 읽는다. head·tail 로 앞·뒤 N줄만 읽을 수 있다. PDF·한글·워드·사진의 내용은 읽지 못한다.',
+      description: deps.documents
+        ? '파일의 내용을 읽는다. 글로 된 파일(txt·md·csv·json·코드 등)과 문서 파일(PDF·한글 hwp/hwpx·워드 docx·엑셀 xlsx·파워포인트 pptx)을 읽을 수 있다. head·tail 로 앞·뒤 N줄만 읽을 수 있다. 사진·그림의 내용은 읽지 못한다.'
+        : '글로 된 파일(txt·md·csv·json·코드 등)의 내용을 읽는다. head·tail 로 앞·뒤 N줄만 읽을 수 있다. PDF·한글·워드·사진의 내용은 읽지 못한다.',
       parameters: {
         type: 'object',
         properties: {
@@ -462,8 +466,12 @@ export function createBuiltinTools(deps: BuiltinDependencies): BuiltinTool[] {
         },
         required: ['path']
       },
-      run(args) {
-        return readTextFile(String(args.path ?? ''), { head: args.head, tail: args.tail, canSeeImages: deps.image?.available() === true })
+      run(args, signal) {
+        return readTextFile(
+          String(args.path ?? ''),
+          { head: args.head, tail: args.tail, canSeeImages: deps.image?.available() === true, documents: deps.documents },
+          signal
+        )
       }
     },
     ...createImageTools(deps.image),

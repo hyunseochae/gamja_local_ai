@@ -7,7 +7,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import type { AgentEvent, ApprovalRequest } from '../src/shared/types'
-import { Agent, asksAboutSentMail, asksForAddress, asksForMail, asksToSendMail, asksWhatToWrite, claimsMailSent, mailStall, saysSendingMail, saysWhatToMail, withoutSentClaims } from '../src/main/agent'
+import { Agent, asksAboutSentMail, asksForAddress, asksForMail, asksToSendMail, asksWhatToWrite, claimsMailSent, mailStall, saysSendingMail, saysWhatToMail, withoutSentClaims, type AgentOptions } from '../src/main/agent'
 import { buildApprovalRequest } from '../src/main/approvalView'
 import { AuditLog } from '../src/main/audit'
 import { Guard, normalizeAllowedDirectories, type GuardPolicy, type InternetPolicy } from '../src/main/guard'
@@ -65,6 +65,8 @@ function harness(
     mailAccounts?: () => readonly string[]
     /** 감자가 사용자를 부르는 이름 */
     callName?: string
+    /** 에이전트에 더 줄 값 (컨텍스트 크기 등) */
+    agent?: Partial<AgentOptions>
   } = {}
 ) {
   const policy: GuardPolicy = {
@@ -102,7 +104,8 @@ function harness(
     historyCharBudget: 10_000,
     home: root,
     mailAccounts: options.mailAccounts,
-    callName: options.callName === undefined ? undefined : () => options.callName ?? ''
+    callName: options.callName === undefined ? undefined : () => options.callName ?? '',
+    ...options.agent
   })
   const auditLines = (): Record<string, unknown>[] =>
     fs.existsSync(auditPath)
@@ -163,6 +166,31 @@ describe('날씨 · 검색은 승인 없이 실행된다', () => {
     expect(h.searches).toEqual([])
     expect(h.auditLines()).toMatchObject([{ tool: 'web_search', decision: 'blocked', outcome: 'not-run' }])
     expect(h.toolResults()[0]).toContain('[차단됨]')
+  })
+
+  it('인터넷에서 찾아 온 것으로 하는 답에는, 답 한 번의 상한만큼 자리를 통째로 남긴다 (길어져도 된다)', async () => {
+    const usage = (promptTokens: number, outputTokens = 20): LlmChunk => ({ usage: { promptTokens, outputTokens } })
+    // num_ctx 8192 · 답 상한 2048: 평소에는 1,229토큰을 남기고(보내는 글 6,963토큰까지), 검색한 뒤에는 2,048토큰을 남긴다(6,144토큰까지)
+    const h = harness(
+      [
+        [{ content: '네, 알겠어요.' }, usage(4000)],
+        [call('web_search', { query: '2027년 삼재 띠' }), usage(6300)],
+        [{ content: '2027년에 삼재인 띠는 …' }, usage(5600, 900)]
+      ],
+      { agent: { contextTokens: 8192, maxResponseTokens: 2048, historyCharBudget: 100_000 } }
+    )
+    const earlier = '나'.repeat(3000)
+    await h.agent.run(earlier)
+    await h.agent.run('내년에 삼재인 띠 검색해줘')
+
+    const contents = (index: number): string[] => h.llm.seen[index].map((message) => message.content)
+    // 검색하기 전: 보내는 글이 6,963토큰 안쪽이라 앞의 대화를 그대로 둔다
+    expect(contents(1)).toContain(earlier)
+    // 검색 결과를 받은 뒤: 길게 답할 자리(2,048토큰)를 남기려고 앞의 대화를 덜어 낸다. 검색 결과는 그대로 간다
+    expect(contents(2)).not.toContain(earlier)
+    expect(contents(2).slice(0, 2)).toEqual(['system', '내년에 삼재인 띠 검색해줘'])
+    expect(h.toolResults()[0]).toContain('검색 결과')
+    expect(h.events.at(-1)).toMatchObject({ type: 'run-end', reason: 'done' })
   })
 })
 

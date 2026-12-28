@@ -25,8 +25,14 @@ export interface LlmTool {
 export interface LlmChunk {
   content?: string
   toolCalls?: LlmToolCall[]
-  /** 응답이 길이 상한(maxResponseTokens)에 걸려 중간에 끊겼다 */
+  /** 응답이 길이 상한(maxResponseTokens)에 걸리거나, 컨텍스트가 꽉 차서 중간에 끊겼다 */
   truncated?: boolean
+  /**
+   * 이 요청에 든 토큰 수. 요청이 끝날 때 한 번 온다.
+   * promptTokens 는 보낸 글 전체(시스템 프롬프트 · 도구 목록 · 대화)의 토큰 수다 — 앞부분이 이미 읽혀 있어도 전체 수가 온다
+   * (실측 Ollama 0.40: 같은 글을 두 번 보내도 두 번 다 1,700). outputTokens 는 모델이 만든 답의 토큰 수.
+   */
+  usage?: { promptTokens: number; outputTokens: number }
 }
 
 export interface LlmClient {
@@ -194,7 +200,11 @@ export class OllamaClient implements LlmClient {
           arguments: call.function.arguments as unknown
         }))
         if (message?.content || toolCalls?.length) yield { content: message?.content || undefined, toolCalls }
-        if (part.done && part.done_reason === 'length') yield { truncated: true }
+        if (part.done) {
+          const usage = typeof part.prompt_eval_count === 'number' ? { promptTokens: part.prompt_eval_count, outputTokens: part.eval_count ?? 0 } : undefined
+          if (part.done_reason === 'length') yield { truncated: true, usage }
+          else if (usage) yield { usage }
+        }
       }
       completed = true
     } finally {

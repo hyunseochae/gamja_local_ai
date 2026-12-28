@@ -29,6 +29,8 @@ import { Agent } from './agent'
 import { AuditLog } from './audit'
 import { loadConfig, writeSeasonOverride, writeUiSetting, writeUserName } from './config'
 import { createDesktopWindows } from './desktopWindows'
+import { createWorkerReader, DOCUMENT_WORKER_HEAP_MB } from './documentReader'
+import createDocumentWorker from './documentWorker?nodeWorker'
 import { Guard, isInside } from './guard'
 import { createHttp } from './internet'
 import { registerIpc } from './ipc'
@@ -309,7 +311,9 @@ function start(): void {
         available: () => canSeeImages,
         describe: (image, question, signal) => llm.describeImage(image, question, signal),
         shrink: shrinkImage
-      }
+      },
+      // 문서(PDF · 한글 · 오피스)에서 글 뽑기: 문서마다 따로 떨어진 스레드에서 한다 (오래 걸리거나 깨진 파일이 감자를 멈추지 않게)
+      documents: createWorkerReader((job) => createDocumentWorker({ workerData: job, resourceLimits: { maxOldGenerationSizeMb: DOCUMENT_WORKER_HEAP_MB } }))
     })
   )
 
@@ -348,12 +352,16 @@ function start(): void {
         userName,
         internet,
         vision: canSeeImages,
+        documents: true,
         platform: process.platform,
         now: new Date()
       }),
     maxToolIterations: config.llm.maxToolIterations,
-    // 한국어·영어가 섞인 글은 토큰당 대략 2~3자. 절반은 도구 목록과 응답 몫으로 남긴다.
+    // 대화 기록의 글자 수 상한 (한국어·영어가 섞인 글은 토큰당 대략 2~3자). 이것만으로는 답을 쓸 자리가 남는다는 보장이 없어서,
+    // 아래 contextTokens · maxResponseTokens 로 실제 토큰 수를 보고 한 번 더 덜어 낸다 (agent.ts 의 contextMessages).
     historyCharBudget: Math.round(config.llm.numCtx * 1.25),
+    contextTokens: config.llm.numCtx,
+    maxResponseTokens: config.llm.maxResponseTokens,
     home,
     // 어디든 읽을 수 있을 때만: 폴더를 말하지 않은 파일 찾기는 홈 폴더 아래 전체에서 한다
     searchRoot: readEverywhere ? home : undefined,

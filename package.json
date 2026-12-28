@@ -14,15 +14,19 @@
     "typecheck:node": "tsc --noEmit -p tsconfig.node.json --composite false",
     "typecheck:web": "tsc --noEmit -p tsconfig.web.json --composite false",
     "typecheck": "npm run typecheck:node && npm run typecheck:web",
+    "shortcuts": "electron scripts/windows-shortcuts.cjs",
+    "shortcuts:remove": "electron scripts/windows-shortcuts.cjs --remove",
     "postinstall": "install-electron"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.3",
     "@modelcontextprotocol/server-filesystem": "^2.5.0",
+    "cfb": "^1.2.2",
     "js-yaml": "^5.6.1",
     "koffi": "^3.5.1",
     "nodemailer": "^11.1.0",
     "ollama": "^0.6.4",
+    "pdfjs-dist": "^6.5.438",
     "zod": "^4.6.7"
   },
   "devDependencies": {
