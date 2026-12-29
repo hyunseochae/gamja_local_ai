@@ -7,7 +7,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import type { AgentEvent, ApprovalRequest } from '../src/shared/types'
-import { Agent, asksAboutContent, asksForFileDetails, asksWhereToLook, namesAFile, offersToRead, endsWithUnfulfilledIntent, isRepeating, writesToolCallAsText, type AgentOptions } from '../src/main/agent'
+import { Agent, asksAboutContent, asksForAll, asksForChange, stallsOnChange, namesInListing, namesToList, asksForFileDetails, asksFromDocuments, mentionsDocuments, pointsAtFile, asksWhereToLook, namesAFile, offersToRead, endsWithUnfulfilledIntent, isRepeating, writesToolCallAsText, type AgentOptions } from '../src/main/agent'
 import { AuditLog } from '../src/main/audit'
 import { Guard, normalizeAllowedDirectories, type GuardPolicy } from '../src/main/guard'
 import type { LlmChunk, LlmClient, LlmMessage } from '../src/main/llm'
@@ -64,7 +64,9 @@ function harness(
   onApproval?: (request: ApprovalRequest, guard: Guard) => void,
   maxToolIterations = 5,
   scopes: Partial<GuardPolicy> = {},
-  extra: Partial<AgentOptions> = {}
+  extra: Partial<AgentOptions> = {},
+  /** 내장 도구에 더 끼워 넣을 것 (문서 내용 찾기 등) */
+  builtin: Partial<Parameters<typeof createBuiltinTools>[0]> = {}
 ): Harness {
   const guard = new Guard(
     {
@@ -100,7 +102,8 @@ function harness(
       allowedDirectories: [allowed],
       outputDirectories: scopes.outputDirectories,
       canRead: (target) => guard.canRead(target),
-      trash: async (target) => void trashed.push(target)
+      trash: async (target) => void trashed.push(target),
+      ...builtin
     })
   )
   const auditPath = path.join(root, 'logs', 'audit.log')
@@ -160,9 +163,9 @@ describe('에이전트 HITL 플로우', () => {
     expect(h.auditLines()).toMatchObject([{ tool: 'write_file', decision: 'approved', outcome: 'ok' }])
   })
 
-  it('거절하면 실행하지 않고, 모델에게 거절 사실을 알린다', async () => {
+  it('거절하면 실행하지 않고, 모델에게 다시 묻지 않고 하지 않았다고 답한다', async () => {
     const h = harness(
-      [[call('write_file', { path: 'memo.txt', content: 'x' })], [{ content: '알겠어요, 만들지 않을게요.' }]],
+      [[call('write_file', { path: 'memo.txt', content: 'x' })], [{ content: '네.' }]],
       (request, guard) => guard.respond(request.requestId, false)
     )
     await h.agent.run('메모 만들어줘')
@@ -170,9 +173,17 @@ describe('에이전트 HITL 플로우', () => {
     expect(h.executed).toEqual([])
     expect(fs.existsSync(path.join(allowed, 'memo.txt'))).toBe(false)
     expect(h.events.some((event) => event.type === 'tool-end' && event.status === 'denied')).toBe(true)
-    const toolMessage = h.llm.seen[1].find((message) => message.role === 'tool')
-    expect(toolMessage?.content).toContain('[거절됨]')
     expect(h.auditLines()).toMatchObject([{ tool: 'write_file', decision: 'denied', outcome: 'not-run' }])
+    // 모델은 한 번만 불렸고(도구를 부른 응답), 답은 감자가 정해진 말로 한다
+    expect(h.llm.seen).toHaveLength(1)
+    const said = h.events.flatMap((event) => (event.type === 'token' ? [event.text] : []))
+    expect(said).toEqual(['네, 하지 않았어요. 아무것도 바뀌지 않았습니다.'])
+    expect(h.events.at(-1)).toMatchObject({ type: 'run-end', reason: 'done' })
+
+    // 다음 말을 할 때 모델은 거절된 것과 감자가 한 말을 기록에서 본다
+    await h.agent.run('고마워')
+    expect(h.llm.seen[1].find((message) => message.role === 'tool')?.content).toContain('[거절됨] 실행하지 않았습니다')
+    expect(h.llm.seen[1].filter((message) => message.role === 'assistant').at(-1)?.content).toBe('네, 하지 않았어요. 아무것도 바뀌지 않았습니다.')
   })
 
   it('허용 폴더 밖 경로는 승인 요청 없이 바로 차단한다', async () => {
@@ -805,6 +816,145 @@ describe('말만 하고 멈춘 모델 떠밀기', () => {
     expect(read.llm.seen).toHaveLength(3)
   })
 
+  it('문서에 적힌 내용을 묻는 말과 특정 파일을 가리키는 말을 가린다', () => {
+    for (const text of ['견적 유효기간이 언제까지라고 적혀 있었지?', '입찰 기초금액이 얼마였는지 문서에서 찾아줘', '지붕 수리는 언제 하기로 했지?', '한국형 발사체 이름에 대한 문서 있어?', '회의에서 뭐라고 했더라', '비트코인 시세가 적힌 문서 있어?', '12월에 가스 사고가 몇 건 났다고 했지?', '올림픽 준비하는 선수들 격려했다는 문서 찾아줘']) {
+      expect(asksFromDocuments(text), text).toBe(true)
+    }
+    for (const text of ['안녕', '다운로드 폴더에 뭐 있어?', '오늘 날씨 어때?', '성적증명서 찾아줘', '내일 비 와?']) expect(asksFromDocuments(text), text).toBe(false)
+    for (const text of ['회의록.docx 요약해줘', '업무보고서 한글 파일 읽어줘', '견적서 엑셀에서 합계가 얼마야?', '입학안내 pdf 요약해줘']) expect(pointsAtFile(text), text).toBe(true)
+    for (const text of ['견적 유효기간이 언제까지라고 적혀 있었지?', '지붕 수리는 언제 하기로 했지?', '한글로 번역해줘']) expect(pointsAtFile(text), text).toBe(false)
+  })
+
+  it('문서에 적힌 내용을 물었는데 찾지 않고 되물으면, 문서 내용에서 찾게 떠민다', async () => {
+    const asked: [string, string][] = []
+    const knowledge = {
+      available: () => true,
+      search: async (query: string, name: string) => {
+        asked.push([query, name])
+        return { text: '[1] 파일: 입찰공고.hwp (한글 문서)\n기초금액 : 금72,300,000원', isError: false }
+      }
+    }
+    const stall = '대장님, 입찰 기초금액이 적힌 문서를 찾아보겠습니다. 어떤 내용으로 검색해 드릴까요?'
+    const script = (): LlmChunk[][] => [[{ content: stall }], [call('search_documents', { query: '입찰 기초금액' })], [{ content: '기초금액은 72,300,000원이에요.' }]]
+    const h = harness(script(), undefined, 6, {}, { searchRoot: allowed }, { knowledge })
+    await h.agent.run('입찰 기초금액이 얼마였는지 문서에서 찾아줘')
+    expect(h.llm.seen).toHaveLength(3)
+    expect(h.llm.seen[1].at(-1)?.content).toContain('search_documents 를 호출하고')
+    expect(h.events.filter((event) => event.type === 'assistant-replace')).toMatchObject([{ text: '' }])
+    expect(asked).toEqual([['입찰 기초금액', '']])
+    expect(h.llm.seen[2].at(-1)?.content).toContain('72,300,000원')
+
+    // 묻고 나서 한마디를 덧붙인 답도 되물음이다
+    const trailing = harness(
+      [[{ content: '대장님, 어떤 지역의 가스 사고 건수를 알고 싶으신가요? 지역을 말씀해주시면 확인해 드릴게요.' }], [call('search_documents', { query: '12월 가스 사고 건수' })], [{ content: '73건이에요.' }]],
+      undefined,
+      6,
+      {},
+      { searchRoot: allowed },
+      { knowledge }
+    )
+    await trailing.agent.run('12월에 가스 사고가 몇 건 났다고 했지?')
+    expect(trailing.llm.seen).toHaveLength(3)
+
+    // 문서 내용으로 찾는 도구가 없으면(임베딩 모델 없음) 떠밀지 않는다
+    const without = harness(script(), undefined, 6, {}, { searchRoot: allowed })
+    await without.agent.run('입찰 기초금액이 얼마였는지 문서에서 찾아줘')
+    expect(without.llm.seen).toHaveLength(1)
+    const off = harness(script(), undefined, 6, {}, { searchRoot: allowed }, { knowledge: { ...knowledge, available: () => false } })
+    await off.agent.run('입찰 기초금액이 얼마였는지 문서에서 찾아줘')
+    expect(off.llm.seen).toHaveLength(1)
+
+    // 문서 이야기가 아닌 물음에 되묻는 것은 그대로 둔다
+    const weather = harness([[{ content: '어느 지역의 날씨가 궁금하신가요?' }]], undefined, 6, {}, { searchRoot: allowed }, { knowledge })
+    await weather.agent.run('오늘 날씨 어때?')
+    expect(weather.llm.seen).toHaveLength(1)
+  })
+
+  it('이름으로 찾지 못하고 그만두려 하면, 내용으로도 찾아보게 한 번 떠민다', async () => {
+    const asked: string[] = []
+    const knowledge = {
+      available: () => true,
+      search: async (query: string) => {
+        asked.push(query)
+        return { text: '[1] 파일: 메모.txt (글 파일)\n견적은 1월 15일까지 유효', isError: false }
+      }
+    }
+    const byName = call('search_files', { path: allowed, pattern: '견적 유효기간' })
+    const h = harness(
+      [[byName], [{ content: '죄송해요, 그런 이름의 파일을 찾지 못했어요.' }], [call('search_documents', { query: '견적 유효기간' })], [{ content: '1월 15일까지예요.' }]],
+      undefined,
+      6,
+      {},
+      { searchRoot: allowed },
+      { knowledge }
+    )
+    await h.agent.run('견적 유효기간이 언제까지야?')
+    expect(h.llm.seen).toHaveLength(4)
+    expect(h.llm.seen[2].at(-1)?.content).toContain('파일 이름으로는 찾지 못했습니다')
+    expect(asked).toEqual(['견적 유효기간'])
+
+    // 이름으로 폴더라도 찾았으면 "못 찾은 것"이 아니다: 찾은 결과가 답이다
+    fs.mkdirSync(path.join(allowed, '취준'))
+    const folder = harness([[call('search_files', { path: allowed, pattern: '취준' })], [{ content: '취준 폴더는 여기 있어요.' }]], undefined, 6, {}, { searchRoot: allowed }, { knowledge })
+    await folder.agent.run('취준 폴더 어디 있어?')
+    expect(folder.llm.seen).toHaveLength(2)
+    expect(folder.events.filter((event) => event.type === 'assistant-replace')).toEqual([])
+
+    // 이미 내용으로 찾아봤으면 다시 떠밀지 않는다
+    const done = harness([[call('search_documents', { query: '견적 유효기간' })], [{ content: '찾지 못했어요. 다른 낱말로 찾아볼까요?' }]], undefined, 6, {}, { searchRoot: allowed }, { knowledge })
+    await done.agent.run('견적 유효기간이 언제까지라고 적혀 있었지?')
+    expect(done.llm.seen).toHaveLength(2)
+  })
+
+  it('문서에 적힌 내용을 물었는데 웹 검색부터 하려 하면, 문서에서 먼저 찾게 한다', async () => {
+    for (const text of ['주민세 재산분 이름이 뭐로 바뀐다고 했지?', '세월호 선장이 어떤 판결을 받았다고 적혀 있었지?', '입찰 기초금액이 얼마였는지 문서에서 찾아줘']) expect(mentionsDocuments(text), text).toBe(true)
+    // 지난 일을 묻는 말투만으로는 문서 이야기로 치지 않는다 (세상일을 묻는 말에도 흔하다)
+    for (const text of ['작년 월드컵 우승팀이 어디였지?', '올해 수능 날짜 검색해줘', '내일 서울 날씨 어때?']) expect(mentionsDocuments(text), text).toBe(false)
+
+    const searched: string[] = []
+    const asked: string[] = []
+    const knowledge = {
+      available: () => true,
+      search: async (query: string) => {
+        asked.push(query)
+        return { text: '[1] 파일: 입법예고.hwpx (한글 문서)\n‘재산분’의 명칭을 ‘사업소분’으로 개정', isError: false }
+      }
+    }
+    const internet = {
+      search: async (query: string) => {
+        searched.push(query)
+        return { text: '검색 결과', isError: false }
+      }
+    }
+    // 가드가 검색을 통과시키도록 검색 도구가 켜진 설정으로 돌린다
+    const searchOn = { internet: { weather: false, defaultPlace: '', search: true, email: false, mailSenders: (): string[] => [], allowedRecipients: [] as string[] } }
+    const web = call('web_search', { query: '주민세 재산분 명칭 변경' })
+    const h = harness([[web], [call('search_documents', { query: '주민세 재산분 명칭' })], [{ content: '사업소분으로 바뀐다고 적혀 있어요.' }]], undefined, 6, searchOn, { searchRoot: allowed }, { knowledge, internet })
+    await h.agent.run('주민세 재산분 이름이 뭐로 바뀐다고 했지?')
+    // 웹 검색은 나가지 않았고, 문서에서 찾았다
+    expect(searched).toEqual([])
+    expect(asked).toEqual(['주민세 재산분 명칭'])
+    expect(h.llm.seen[1].at(-1)?.content).toContain('먼저 search_documents 로')
+    expect(h.auditLines().map((line) => line.tool)).toEqual(['search_documents'])
+
+    // 문서를 보지 않고 웹 검색을 고집해도 두 번까지만 막는다 (세 번째는 하게 둔다)
+    const stubborn = harness([[web], [web], [web], [{ content: '웹에서 찾았어요.' }]], undefined, 6, searchOn, { searchRoot: allowed }, { knowledge, internet })
+    await stubborn.agent.run('주민세 재산분 이름이 뭐로 바뀐다고 했지?')
+    expect(searched).toEqual(['주민세 재산분 명칭 변경'])
+    searched.length = 0
+
+    // 문서에서 찾아본 뒤의 웹 검색은 그대로 한다
+    const both = harness([[web], [call('search_documents', { query: '주민세' })], [web], [{ content: '웹에서 찾았어요.' }]], undefined, 6, searchOn, { searchRoot: allowed }, { knowledge, internet })
+    await both.agent.run('주민세 재산분 이름이 뭐로 바뀐다고 했지?')
+    expect(searched).toEqual(['주민세 재산분 명칭 변경'])
+
+    // 문서 이야기가 아닌 물음의 웹 검색은 막지 않는다
+    searched.length = 0
+    const world = harness([[call('web_search', { query: '2026 수능 날짜' })], [{ content: '11월 19일이에요.' }]], undefined, 6, searchOn, { searchRoot: allowed }, { knowledge, internet })
+    await world.agent.run('올해 수능 날짜 검색해줘')
+    expect(searched).toEqual(['2026 수능 날짜'])
+  })
+
   it('사용자에게 되묻는 답변은 그대로 끝낸다', async () => {
     const h = harness([[{ content: '그 폴더를 확인해볼까요?' }]])
     await h.agent.run('받은 파일 어디 있어?')
@@ -813,11 +963,17 @@ describe('말만 하고 멈춘 모델 떠밀기', () => {
   })
 
   it('떠밀어도 계속 말만 하면 두 번까지만 시도하고 끝낸다', async () => {
-    const h = harness([[{ content: '이제 옮기겠습니다.' }]], undefined, 10)
-    await h.agent.run('정리해줘')
+    const h = harness([[{ content: '이제 만들겠습니다.' }]], undefined, 10)
+    await h.agent.run('요약 파일 만들어줘')
     expect(h.llm.seen).toHaveLength(3)
     expect(h.executed).toEqual([])
     expect(h.events.at(-1)).toMatchObject({ type: 'run-end', reason: 'done' })
+
+    // 옮기기 · 정리를 해 달라는 말은 따로 두 번 더 떠민다 (그래도 네 번에서 그친다)
+    const change = harness([[{ content: '이제 옮기겠습니다.' }]], undefined, 10)
+    await change.agent.run('정리해줘')
+    expect(change.llm.seen).toHaveLength(5)
+    expect(change.events.at(-1)).toMatchObject({ type: 'run-end', reason: 'done' })
   })
 })
 
@@ -950,7 +1106,7 @@ describe('대화가 길어져도 답을 쓸 자리를 남긴다', () => {
     const first = big('first.txt', 'a')
     const second = big('second.txt', 'b')
     const h = harness(
-      [[call('read_text_file', { path: first }), usage(4500)], [call('read_text_file', { path: second }), usage(6800)], [{ content: '두 파일을 읽었어요.' }, usage(5000)]],
+      [[call('read_text_file', { path: first }), usage(1500)], [call('read_text_file', { path: second }), usage(4800)], [{ content: '두 파일을 읽었어요.' }, usage(5000)]],
       undefined,
       5,
       {},
@@ -960,10 +1116,291 @@ describe('대화가 길어져도 답을 쓸 자리를 남긴다', () => {
 
     const results = h.llm.seen[2].filter((message) => message.role === 'tool').map((message) => message.content)
     expect(results).toHaveLength(2)
-    // 먼저 읽은 것은 줄이고, 방금 읽은 것은 그대로 둔다
+    // 먼저 읽은 것은 줄이고, 방금 읽은 것은 그대로 둔다 (먼저 읽은 것을 줄인 것만으로 자리가 난다)
     expect(results[0].length).toBeLessThan(1100)
     expect(results[0]).toContain('앞에서 본 결과라 여기까지만 남겼습니다')
     expect(results[1].length).toBeGreaterThan(5000)
+    expect(results[1]).not.toContain('여기까지만 볼 수 있습니다')
     expect(h.events.at(-1)).toMatchObject({ type: 'run-end', reason: 'done' })
+  })
+
+  it('방금 받은 도구 결과 하나가 자리를 다 차지하면, 그 결과의 뒤쪽을 덜어 내 답을 쓸 자리를 남긴다', async () => {
+    const file = path.join(allowed, 'long.txt')
+    fs.writeFileSync(file, Array.from({ length: 70 }, (_, index) => `${String(index).padStart(2, '0')} ${'가'.repeat(76)}\n`).join(''))
+    // 시스템 프롬프트와 도구 목록만 5,200토큰이다 (2026-12-28 에 실제로 본 숫자: 5,211). 여기에 5,600자를 더하면 6,963토큰을 넘는다
+    const h = harness([[call('read_text_file', { path: file }), usage(5200)], [{ content: '앞부분만 읽었어요.' }, usage(6900)]], undefined, 5, {}, sizes)
+    await h.agent.run('long.txt 읽어줘')
+
+    const result = h.llm.seen[1].find((message) => message.role === 'tool')?.content ?? ''
+    // (6,963 - 5,200) ÷ 0.6 ≈ 2,900자까지 더 보낼 수 있다
+    expect(result.length).toBeGreaterThan(1500)
+    expect(result.length).toBeLessThan(3000)
+    // 줄이 끝나는 곳에서 끊고, 뒤가 더 있다고 적는다
+    const lines = result.split('\n')
+    expect(lines.at(-1)).toContain('여기까지만 볼 수 있습니다')
+    expect(lines.at(-2)).toMatch(/^\d\d 가{76}$/)
+    expect(result).toContain('00 가')
+    expect(h.events.at(-1)).toMatchObject({ type: 'run-end', reason: 'done' })
+  })
+
+  it('가늠이 빗나가 답이 끊겨도, 덜어 낼 대화가 없으면 방금 받은 결과를 절반으로 줄여 다시 묻는다', async () => {
+    const file = path.join(allowed, 'long.txt')
+    fs.writeFileSync(file, `${'가'.repeat(79)}\n`.repeat(70))
+    const h = harness(
+      [
+        // 토큰 수를 알려 주지 않아 가늠하지 못했다
+        [call('read_text_file', { path: file })],
+        // 보낸 글이 8,178토큰이라 답을 14토큰밖에 못 썼다 (2026-12-28 에 실제로 본 숫자)
+        [{ content: '다운로드 폴더에서 총 43개의' }, { truncated: true, usage: { promptTokens: 8178, outputTokens: 14 } }],
+        [{ content: '앞부분만 읽었어요.' }, usage(6500, 30)]
+      ],
+      undefined,
+      5,
+      {},
+      sizes
+    )
+    await h.agent.run('long.txt 읽어줘')
+
+    expect(h.llm.seen).toHaveLength(3)
+    const lengths = [1, 2].map((index) => h.llm.seen[index].find((message) => message.role === 'tool')?.content.length ?? 0)
+    expect(lengths[0]).toBeGreaterThan(5000)
+    expect(lengths[1]).toBeLessThan(lengths[0] * 0.6)
+    expect(lengths[1]).toBeGreaterThan(1500)
+    expect(h.events.at(-1)).toMatchObject({ type: 'run-end', reason: 'done' })
+  })
+})
+
+describe('모두 보여 달라고 하면 빠짐없이 적는다', () => {
+  const photos = (count: number): string[] => Array.from({ length: count }, (_, index) => `IMG_000${index + 1}.jpg`)
+  const put = (names: string[]): void => names.forEach((name) => fs.writeFileSync(path.join(allowed, name), 'x'))
+  const nudged = (h: Harness): boolean => h.llm.seen.some((messages) => messages.at(-1)?.content.startsWith('(자동 안내) 사용자는 찾은 것을 모두'))
+
+  it('모두 보여 달라는 말을 알아본다', () => {
+    for (const text of ['다운로드에서 사진 파일 모두 찾아줘', '바탕화면에 있는 거 전부 보여줘', '문서 폴더에 뭐가 있는지 다 알려줘', 'pdf 파일 목록 전체 보여줘', '빠짐없이 알려줘']) {
+      expect(asksForAll(text), text).toBe(true)
+    }
+    // 개수를 말하지 않았거나, 보여 달라는 것이 아니라 무언가를 하라는 말이다 (그 목록은 승인 카드에 나온다)
+    for (const text of ['다운로드에서 사진 파일 찾아줘', '다운로드 폴더의 사진을 모두 사진 폴더로 옮겨줘', '이거 전부 지워줘', '다운로드 폴더 전부 정리해줘', '회의록 전부 읽어줘', '다음 주 일정 알려줘']) {
+      expect(asksForAll(text), text).toBe(false)
+    }
+  })
+
+  it('찾기 · 폴더 보기 결과에서 이름을 뽑는다 (묶인 줄과 경로째 적힌 줄 모두)', () => {
+    const result = [
+      '"사진" 찾기: C:\\Users\\me 아래에서 5개 찾음 (폴더 1개 · 파일 4개)',
+      '[DIR] C:\\Users\\me\\Pictures\\여행 사진  (어제)',
+      '아래 4개는 모두 C:\\Users\\me\\Downloads 폴더 안에 있습니다:',
+      '[FILE] IMG_0001.jpg  (1.2MB, 오늘 17:48)',
+      '[FILE] 가족 (2).png  (3KB, 12월 1일)',
+      '[FILE] /Users/me/Desktop/screenshot.png  (3KB, 12월 1일)',
+      '… 나머지 2개는 생략했습니다.'
+    ].join('\n')
+    expect(namesInListing(result)).toEqual(['여행 사진', 'IMG_0001.jpg', '가족 (2).png', 'screenshot.png'])
+  })
+
+  it('개수만 말하고 끝내려 하면, 이름을 빠짐없이 적게 한 번 떠민다', async () => {
+    const names = photos(8)
+    put(names)
+    const h = harness([
+      [call('search_files', { path: allowed, pattern: '사진' })],
+      [{ content: '총 8개의 사진 파일을 찾았습니다. 혹시 이 가운데 보고 싶은 사진이 있으신가요?' }],
+      [{ content: `사진 파일 8개를 찾았어요.\n${names.join('\n')}` }]
+    ])
+    await h.agent.run('여기서 사진 파일 모두 찾아줘')
+
+    expect(h.llm.seen).toHaveLength(3)
+    // 찾기 결과의 끝에 미리 알려 두고, 그래도 개수만 말하면 떠민다
+    expect(h.llm.seen[1].at(-1)).toMatchObject({ role: 'tool', content: expect.stringMatching(/IMG_0008\.jpg[^]*\(안내: 사용자는 모두 보여 달라고 했습니다[^]*이름 8개를 하나도 빼지 말고/) })
+    expect(h.llm.seen[2].at(-1)?.content).toContain('이름 8개를 하나도 빼지 말고')
+    // 개수만 말한 답은 화면에서 걷어 내고, 전체 목록이 답으로 남는다
+    expect(h.events.filter((event) => event.type === 'assistant-replace')).toMatchObject([{ text: '' }])
+    expect(h.events.at(-1)).toMatchObject({ type: 'run-end', reason: 'done' })
+  })
+
+  it('종류를 말했으면 폴더 보기 결과 가운데 그 종류의 것만 빠짐없이 적으면 된다', async () => {
+    const names = photos(8)
+    put([...names, '견적서.xlsx', '계약서.pdf', '메모.txt', '발표.pptx'])
+    const result = ['[FILE] 견적서.xlsx  (1KB, 오늘)', ...names.map((name) => `[FILE] ${name}  (1KB, 오늘)`), '[DIR] 사진 모음  (오늘)'].join('\n')
+    expect(namesToList('여기 있는 사진 전부 보여줘', result)).toEqual({ names, ofKind: true })
+    // 종류를 말하지 않았거나, 폴더를 부르는 이름이거나, 그 종류가 하나도 없으면 결과 전체다
+    expect(namesToList('여기 있는 거 전부 보여줘', result).names).toHaveLength(10)
+    expect(namesToList('사진 폴더에 있는 거 전부 보여줘', result)).toMatchObject({ ofKind: false })
+    expect(namesToList('여기 있는 동영상 전부 보여줘', result)).toMatchObject({ ofKind: false })
+
+    const h = harness([[call('list_directory', { path: allowed })], [{ content: `사진 파일이 8개 있어요.\n${names.map((name) => `- ${name}`).join('\n')}` }]])
+    await h.agent.run('이 폴더에 있는 사진 전부 보여줘')
+    // 사진 8개를 다 적었다: 다른 파일 4개를 적지 않았다고 떠밀지 않는다
+    expect(nudged(h)).toBe(false)
+    expect(h.llm.seen[1].at(-1)?.content).toContain('사용자가 말한 종류의 파일 8개의 이름을 하나도 빼지 말고')
+  })
+
+  it('몇 개만 적고 줄여도 떠민다. 떠민 뒤에도 줄이면 그대로 둔다 (한 번만 떠민다)', async () => {
+    const names = photos(8)
+    put(names)
+    const short = `8개를 찾았어요.\n${names.slice(0, 3).join('\n')}\n외 5개`
+    const h = harness([[call('search_files', { path: allowed, pattern: '사진' })], [{ content: short }], [{ content: short }]])
+    await h.agent.run('여기서 사진 파일 전부 보여줘')
+    expect(h.llm.seen).toHaveLength(3)
+    expect(h.events.at(-1)).toMatchObject({ type: 'run-end', reason: 'done' })
+  })
+
+  it('이미 다 적었거나, 모두라고 하지 않았거나, 몇 개 안 되면 떠밀지 않는다', async () => {
+    const names = photos(8)
+    put(names)
+    const search = call('search_files', { path: allowed, pattern: '사진' })
+    const complete = harness([[search], [{ content: `8개를 찾았어요.\n${names.map((name) => `- \`${name}\``).join('\n')}` }]])
+    await complete.agent.run('여기서 사진 파일 모두 찾아줘')
+    expect(nudged(complete)).toBe(false)
+
+    const plain = harness([[search], [{ content: '사진 파일 8개를 찾았어요.' }]])
+    await plain.agent.run('여기서 사진 파일 찾아줘')
+    expect(nudged(plain)).toBe(false)
+    expect(plain.llm.seen[1].at(-1)?.content).not.toContain('안내:')
+
+    // 폴더 보기(list_directory) 결과도 같은 기준으로 본다
+    const listing = harness([[call('list_directory', { path: allowed })], [{ content: '파일이 8개 있어요.' }], [{ content: names.join('\n') }]])
+    await listing.agent.run('이 폴더에 뭐가 있는지 다 알려줘')
+    expect(nudged(listing)).toBe(true)
+
+    for (const name of names.slice(3)) fs.rmSync(path.join(allowed, name))
+    const few = harness([[search], [{ content: '사진 파일 3개를 찾았어요.' }]])
+    await few.agent.run('여기서 사진 파일 모두 찾아줘')
+    expect(nudged(few)).toBe(false)
+  })
+})
+
+describe('승인 카드에서 거절하면 거기서 끝낸다', () => {
+  const deny = (request: ApprovalRequest, guard: Guard): void => void guard.respond(request.requestId, false)
+  const said = (h: Harness): string[] => h.events.flatMap((event) => (event.type === 'token' ? [event.text] : []))
+  const put = (name: string): string => {
+    const file = path.join(allowed, name)
+    fs.writeFileSync(file, 'x')
+    return file
+  }
+
+  it('앞서 실제로 바뀐 것이 있으면 "아무것도 바뀌지 않았습니다" 를 붙이지 않는다', async () => {
+    const source = put('a.txt')
+    let asked = 0
+    const h = harness(
+      [[call('move_file', { source, destination: path.join(allowed, 'b.txt') })], [call('delete_file', { path: path.join(allowed, 'b.txt') })], [{ content: '네.' }]],
+      // 옮기기는 허락하고, 지우기는 거절한다
+      (request, guard) => void guard.respond(request.requestId, asked++ === 0)
+    )
+    await h.agent.run('a.txt 를 b.txt 로 바꾸고 지워줘')
+    expect(fs.existsSync(path.join(allowed, 'b.txt'))).toBe(true)
+    expect(h.trashed).toEqual([])
+    expect(said(h).at(-1)).toBe('네, 하지 않았어요.')
+    expect(h.llm.seen).toHaveLength(2)
+  })
+
+  it('한 응답에서 함께 부른 나머지 호출은 실행하지 않는다', async () => {
+    const first = put('a.txt')
+    const second = put('c.txt')
+    const both: LlmChunk = {
+      toolCalls: [
+        { name: 'move_file', arguments: { source: first, destination: path.join(allowed, 'b.txt') } },
+        { name: 'move_file', arguments: { source: second, destination: path.join(allowed, 'd.txt') } }
+      ]
+    }
+    const h = harness([[both], [{ content: '네.' }]], deny)
+    await h.agent.run('둘 다 이름 바꿔줘')
+    // 승인 카드는 한 번만 뜨고, 둘 다 그대로다
+    expect(h.approvals).toHaveLength(1)
+    expect(fs.existsSync(first)).toBe(true)
+    expect(fs.existsSync(second)).toBe(true)
+    expect(said(h)).toEqual(['네, 하지 않았어요. 아무것도 바뀌지 않았습니다.'])
+
+    await h.agent.run('고마워')
+    const results = h.llm.seen[1].filter((message) => message.role === 'tool').map((message) => message.content)
+    expect(results).toEqual([expect.stringContaining('[거절됨]'), expect.stringContaining('[중단됨]')])
+  })
+})
+
+describe('옮기기 · 지우기를 해 달라고 하면 되묻지 않고 한다', () => {
+  const approve = (request: ApprovalRequest, guard: Guard): void => void guard.respond(request.requestId, true)
+  const pushed = (h: Harness): number => h.llm.seen.filter((messages) => messages.at(-1)?.content.includes('허락은 시스템이 승인 버튼으로')).length
+
+  it('해 달라는 말과 그렇지 않은 말을 가려낸다', () => {
+    for (const text of ['다운로드 폴더의 옛문서.doc 지워줘', '회사 폴더에 있는 파일 전부 보관 폴더로 옮겨줘', '다운로드 폴더 정리해줘', '이름을 스캔_2026.pdf 로 바꿔 주세요', '이거 휴지통으로 보내줘', '사진 폴더로 옮겨']) {
+      expect(asksForChange(text), text).toBe(true)
+    }
+    for (const text of ['다운로드 폴더에 뭐가 있어?', '파일 옮기는 방법 알려줘', '회의록 요약해서 메일로 보내줘', '어제 정리한 파일 어디 있어?', '삭제된 파일 찾아줘']) {
+      expect(asksForChange(text), text).toBe(false)
+    }
+  })
+
+  it('그 도구를 부르지 않고 멈춘 답을 알아본다', () => {
+    // 2026-12-28 에 gemma4:e4b 가 실제로 한 말들
+    for (const [content, looked] of [
+      ["네, 대장님. 다운로드 폴더에 있는 '옛문서.doc' 파일을 휴지통으로 보내 드릴까요?", false],
+      ["이제 이 '회사' 폴더 안에 있는 모든 파일들을 바탕화면의 '보관' 폴더로 옮기면 될까요?", true],
+      ["혹시 바탕화면에 '보관 폴더'라는 이름의 폴더가 있는지 확인해 드릴까요? 아니면 다른 경로를 알려주시면 그곳으로 파일을 옮길 수 있습니다.", true],
+      ['종류별로 자동으로 정리해도 괜찮을까요?', false],
+      ["이제 이 파일들을 바탕화면의 '보관' 폴더로 옮기겠습니다. 혹시 '보관' 폴더가 없다면 새로 만들까요?", true],
+      ["대장님, '문서 폴더의 회사 폴더'가 정확히 어떤 경로인지 알려주시겠어요?", false],
+      ["대장님, 문서 폴더 안에 '회사'라는 이름의 폴더가 있는지 먼저 확인해 볼게요.", false],
+      ['', true]
+    ] as const) {
+      expect(stallsOnChange(content, looked), content).toBe(true)
+    }
+    // 살펴본 뒤에 고르라고 묻는 말 · 다 했다는 말 · 할 수 없다는 말은 멈춘 것이 아니다
+    for (const content of ['회의록이 두 개 있어요. 어느 것을 말씀하시는 건가요?', '네, 휴지통으로 보냈어요.', '그 폴더의 파일은 휴지통으로 보낼 수 없어요.']) {
+      expect(stallsOnChange(content, true), content).toBe(false)
+    }
+  })
+
+  it('지워 달라고 했는데 지워도 되느냐고 되물으면, 바로 부르게 떠민다 (허락은 승인 카드가 받는다)', async () => {
+    const target = path.join(allowed, '옛문서.doc')
+    fs.writeFileSync(target, 'x')
+    const h = harness([[{ content: "네, '옛문서.doc' 파일을 휴지통으로 보내 드릴까요?" }], [call('delete_file', { path: target })], [{ content: '휴지통으로 보냈어요.' }]], approve)
+    await h.agent.run('옛문서.doc 지워줘')
+
+    expect(pushed(h)).toBe(1)
+    // 되묻는 말은 화면에서 걷어 낸다 (바로 아래에 승인 카드가 뜬다)
+    expect(h.events.filter((event) => event.type === 'assistant-replace')).toMatchObject([{ text: '' }])
+    expect(h.approvals).toHaveLength(1)
+    expect(h.trashed).toEqual([target])
+  })
+
+  it('살펴보기도 전에 경로를 되묻거나, 살펴본 뒤에 옮기겠다고만 해도 떠민다 (두 번까지)', async () => {
+    fs.mkdirSync(path.join(allowed, '회사'))
+    for (const name of ['a.txt', 'b.txt']) fs.writeFileSync(path.join(allowed, '회사', name), 'x')
+    const h = harness(
+      [
+        [{ content: "'회사 폴더'가 정확히 어떤 경로인지 알려주시겠어요?" }],
+        [call('list_directory', { path: path.join(allowed, '회사') })],
+        [{ content: '파일 2개를 확인했습니다. 이제 보관 폴더로 옮기겠습니다.' }],
+        [call('move_files', { destination: path.join(allowed, '보관'), path: path.join(allowed, '회사'), pattern: '*' })],
+        [{ content: '2개를 옮겼어요.' }]
+      ],
+      approve,
+      8
+    )
+    await h.agent.run('회사 폴더에 있는 파일 전부 보관 폴더로 옮겨줘')
+
+    expect(pushed(h)).toBe(2)
+    expect(fs.readdirSync(path.join(allowed, '보관')).sort()).toEqual(['a.txt', 'b.txt'])
+    expect(h.events.at(-1)).toMatchObject({ type: 'run-end', reason: 'done' })
+  })
+
+  it('세 번째에는 떠밀지 않고, 그 말을 그대로 둔다', async () => {
+    const ask = "어느 폴더인지 알려주시겠어요?"
+    const h = harness([[{ content: ask }], [{ content: ask }], [{ content: ask }]])
+    await h.agent.run('회사 폴더에 있는 파일 전부 보관 폴더로 옮겨줘')
+    expect(pushed(h)).toBe(2)
+    expect(h.llm.seen).toHaveLength(3)
+    expect(h.events.at(-1)).toMatchObject({ type: 'run-end', reason: 'done' })
+  })
+
+  it('그 도구를 이미 불러 본 뒤의 말, 해 달라고 하지 않은 일은 떠밀지 않는다', async () => {
+    const target = path.join(outside, '옛문서.doc')
+    fs.writeFileSync(target, 'x')
+    const blocked = harness([[call('delete_file', { path: target })], [{ content: '그 폴더의 파일은 휴지통으로 보낼 수 없어요. 다운로드 폴더로 옮겨 드릴까요?' }]])
+    await blocked.agent.run('옛문서.doc 지워줘')
+    expect(pushed(blocked)).toBe(0)
+
+    const offered = harness([[call('list_directory', { path: allowed })], [{ content: '오래된 파일이 많네요. 정리해 드릴까요?' }]])
+    await offered.agent.run('이 폴더에 뭐가 있어?')
+    expect(pushed(offered)).toBe(0)
   })
 })

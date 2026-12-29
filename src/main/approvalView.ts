@@ -107,11 +107,41 @@ export function buildApprovalRequest(
       })
       details.push({ kind: 'path', label: '정리할 폴더', value: show(args.path) })
       details.push({ kind: 'code', label: '옮길 내용', value: lines.join('\n'), note: `파일 ${moves.length.toLocaleString('ko-KR')}개` })
+      // 어떤 파일이 어느 폴더로 가는지 전부 보여 주고, 옮기지 않을 파일은 여기서 뺄 수 있다
+      details.push({
+        kind: 'pick',
+        field: 'skip',
+        label: '옮길 파일',
+        items: moves.map((move) => ({ name: baseName(move.source).normalize('NFC'), note: `→ ${folderName(parentPath(move.destination))}`.normalize('NFC') }))
+      })
       const unmatched = typeof args.unmatched === 'number' ? args.unmatched : 0
       const deferred = typeof args.deferred === 'number' ? args.deferred : 0
       if (deferred > 0) details.push({ kind: 'warning', value: `한 번에 ${moves.length}개까지만 옮겨요. 나머지 ${deferred}개는 다시 정리해야 해요.` })
       else if (unmatched > 0) details.push({ kind: 'warning', value: `규칙에 해당하지 않는 파일 ${unmatched}개는 그대로 둬요.` })
       summary = `${folderName(str(args.path))} 폴더의 파일 ${moves.length}개를 ${used.length}개 폴더로 나눠 옮겨요`
+      break
+    }
+    case 'move_files': {
+      const moves = (Array.isArray(args.moves) ? args.moves : []) as { source: string; destination: string }[]
+      const destination = str(args.destination)
+      const from = str(args.from)
+      details.push({ kind: 'path', label: '옮길 곳', value: show(destination) })
+      if (from !== '') details.push({ kind: 'path', label: '지금 위치', value: show(from) })
+      // 목록은 자르지 않는다: 무엇이 옮겨지는지 다 보고, 옮기지 않을 것은 여기서 뺀다
+      details.push({
+        kind: 'pick',
+        field: 'skip',
+        label: '옮길 파일',
+        // 여러 폴더에서 모은 파일이면 어느 폴더의 것인지 함께 보여 준다
+        items: moves.map((move) => ({ name: baseName(move.source).normalize('NFC'), note: from === '' ? folderName(parentPath(move.source)).normalize('NFC') : undefined }))
+      })
+      if (!exists(destination)) details.push({ kind: 'warning', value: `${folderName(destination)} 폴더가 아직 없어요. 새로 만들어서 옮겨요.` })
+      const deferred = typeof args.deferred === 'number' ? args.deferred : 0
+      if (deferred > 0) details.push({ kind: 'warning', value: `한 번에 ${moves.length}개까지만 옮겨요. 나머지 ${deferred}개는 다시 말해 주세요.` })
+      const missing = Array.isArray(args.missing) ? args.missing.length : 0
+      if (missing > 0) details.push({ kind: 'warning', value: `찾을 수 없는 파일 ${missing}개는 뺐어요.` })
+      details.push({ kind: 'warning', value: '이름이 같은 파일이 이미 있으면 덮어쓰지 않고 그대로 둬요.' })
+      summary = `파일 ${moves.length}개를 ${folderName(destination)} 폴더로 옮겨요`
       break
     }
     case 'delete_file':

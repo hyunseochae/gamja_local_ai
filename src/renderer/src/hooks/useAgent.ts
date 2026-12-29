@@ -119,7 +119,11 @@ function reduce(state: State, action: Action): State {
             ]
           }
         case 'tool-update':
-          return { ...state, items: patch(state.items, event.callId, (item) => (item.kind === 'tool' ? { ...item, status: event.status } : item)) }
+          // 승인 카드에서 고친 것(옮길 파일을 몇 개 뺐다 · 메일 제목을 고쳤다)이 이름표에도 보이게 한다
+          return {
+            ...state,
+            items: patch(state.items, event.callId, (item) => (item.kind === 'tool' ? { ...item, status: event.status, label: event.label ?? item.label } : item))
+          }
         case 'tool-end':
           return {
             ...state,

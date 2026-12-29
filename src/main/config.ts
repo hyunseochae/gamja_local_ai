@@ -113,7 +113,7 @@ export const ConfigSchema = z.object({
       model: z.string().min(1).default('qwen2.5:14b'),
       temperature: z.number().min(0).max(2).default(0.2),
       maxToolIterations: z.number().int().min(1).max(50).default(10),
-      numCtx: z.number().int().min(2048).max(262144).default(8192),
+      numCtx: z.number().int().min(2048).max(262144).default(12288),
       maxResponseTokens: z.number().int().min(128).max(32768).default(2048),
       /** 생각(thinking) 기능을 켤지. 적지 않으면 모델의 기본값대로 (생각 기능이 없는 모델에는 적지 않는다) */
       think: z.boolean().optional(),
@@ -135,6 +135,11 @@ export const ConfigSchema = z.object({
     .object({
       /** 읽기 범위. everywhere = 이 PC 의 디스크 전체, allowed = allowedDirectories 안에서만 */
       readAccess: z.enum(['allowed', 'everywhere']).default('allowed'),
+      /**
+       * 옮기기 범위. everywhere = 읽을 수 있는 곳 어디서든 파일을 옮기고 폴더를 만들 수 있다 (운영체제 · 프로그램 · 앱 데이터 폴더와
+       * 읽기 차단 경로는 빼고, 옮길 때마다 승인을 받는다). allowed = allowedDirectories 안에서만.
+       */
+      moveAccess: z.enum(['allowed', 'everywhere']).default('allowed'),
       /** readAccess 가 everywhere 여도 읽지 않는 곳 (비밀번호·인증 키 보관소) */
       readBlockedPaths: z.array(z.string()).default([...DEFAULT_READ_BLOCKED]),
       /** 파일을 옮기고 지울 수 있는 폴더 (정리) */
@@ -175,6 +180,22 @@ export const ConfigSchema = z.object({
           allowedRecipients: z.array(z.string()).default([])
         })
         .prefault({})
+    })
+    .prefault({}),
+  /**
+   * 문서 색인 — 문서를 미리 읽어 조각내고 임베딩해 두었다가 내용으로 찾는다 (search_documents).
+   * 임베딩은 이 PC 의 Ollama 로만 하고, 색인은 사용자 데이터 폴더에 둔다.
+   * 기본값은 꺼짐이다: 켜면 읽을 수 있는 문서의 글이 색인 파일에 사본으로 저장된다. 끄면 그 색인을 지운다.
+   */
+  knowledge: z
+    .object({
+      enabled: z.boolean().default(false),
+      /** 임베딩 모델 (ollama pull 로 받아 둔 것). 바꾸면 색인을 처음부터 다시 만든다 */
+      embeddingModel: z.string().trim().min(1).max(100).default('embeddinggemma'),
+      /** 미리 읽어 둘 폴더. 비워 두면 읽을 수 있는 범위 전체 (readAccess 가 everywhere 면 홈 폴더, 아니면 allowedDirectories) */
+      directories: z.array(z.string().min(1)).max(32).default([]),
+      /** 새 파일 · 바뀐 파일을 찾으러 폴더를 다시 훑는 간격(분) */
+      rescanMinutes: z.number().int().min(1).max(1440).default(10)
     })
     .prefault({}),
   mcpServers: z.record(z.string(), McpServerSchema).default(DEFAULT_MCP_SERVERS)

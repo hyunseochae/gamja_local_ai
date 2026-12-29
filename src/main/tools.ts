@@ -9,7 +9,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { folderName } from '@shared/toolLabels'
 import { DAY_MS, formatDate, formatSize, formatWhen, startOfDay } from './fileFormat'
-import { isInside, type Guard, type GuardTicket, type OrganizePlan, type ReadWalk, type ToolTraits } from './guard'
+import { isInside, type Guard, type GuardTicket, type MovePlan, type OrganizePlan, type ReadWalk, type ToolTraits } from './guard'
 import type { DocumentReader } from './documentReader'
 import { describeImage, type ImageDependencies } from './imageTools'
 import { copyFile, fileInfo, readTextFile, searchFiles } from './readTools'
@@ -61,6 +61,15 @@ export interface BuiltinDependencies {
   image?: ImageRunner
   /** 문서 파일(PDF · 한글 · 오피스)에서 글을 뽑는 일꾼 (documentReader.ts). 없으면 read_text_file 은 글로 된 파일만 읽는다 */
   documents?: DocumentReader
+  /** 읽어 둔 문서의 내용에서 찾기 (knowledge/). 없으면 도구 목록에 넣지 않는다 */
+  knowledge?: KnowledgeRunner
+}
+
+/** 읽어 둔 문서의 내용에서 찾는 일 (knowledge/knowledge.ts) */
+export interface KnowledgeRunner {
+  /** 지금 쓸 수 있는가 (임베딩 모델이 있을 때). 거짓인 동안에는 모델에게 이 도구를 보여 주지 않는다 */
+  available: () => boolean
+  search: (query: string, name: string, signal: AbortSignal) => Promise<ToolResult>
 }
 
 /** 이미지를 모델에게 보여 주는 일 (imageTools.ts). 이미지는 이 PC 의 Ollama 로만 간다 */
@@ -129,8 +138,12 @@ export function slimSchema(schema: unknown): unknown {
 
 // ───────────────────────────── 폴더 살펴보기 ─────────────────────────────
 
-/** 한 번에 보여 주는 항목 수. 폴더가 아무리 커도 모델이 읽고 답하는 양이 일정하도록 묶어 둔다. */
-export const LIST_LIMIT = 40
+/**
+ * 한 번에 보여 주는 항목 수. 폴더가 아무리 커도 모델이 읽고 답하는 양이 일정하도록 묶어 둔다.
+ * 40개이던 때에는 항목이 55개인 다운로드 폴더에서 "사진 전부 보여줘" 에 사진 43개 가운데 40개만 답했다 (실측 2026-12-28, gemma4:e4b —
+ * 나머지 3개는 목록에 나오지 않았다). 한 줄이 40자쯤이라 100개여도 4,000자다.
+ */
+export const LIST_LIMIT = 100
 /** 목록에서 빼는 시스템 파일 (Windows 의 desktop.ini · thumbs.db, macOS 의 .DS_Store · .localized) */
 const LIST_SKIPPED = new Set(['desktop.ini', 'thumbs.db', '.ds_store', '.localized'])
 
@@ -235,6 +248,82 @@ async function moveOne(source: string, destination: string): Promise<void> {
 
 const sample = (names: string[], max = 5): string => names.slice(0, max).join(', ') + (names.length > max ? ` 외 ${names.length - max}개` : '')
 
+/** 파일 · 폴더 하나를 옮기거나 이름을 바꾼다. 옮겨 넣을 폴더가 없으면 만들고, 그 자리에 이미 있으면 덮어쓰지 않는다. */
+export async function moveFile(source: string, destination: string): Promise<ToolResult> {
+  if (source === '' || destination === '') return { text: 'source 와 destination 이 필요합니다.', isError: true }
+  try {
+    if (!(await pathExists(source))) return { text: `옮길 파일이 없습니다: ${source}`, isError: true }
+    if (await pathExists(destination)) return { text: `그 자리에 같은 이름이 이미 있어서 옮기지 않았습니다: ${destination}`, isError: true }
+    await fs.promises.mkdir(path.dirname(destination), { recursive: true })
+    await moveOne(source, destination)
+    return { text: `옮겼습니다: ${source} → ${destination}`, isError: false }
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code
+    const reason = code === 'EISDIR' || code === 'EPERM' ? '폴더는 다른 드라이브로 옮길 수 없습니다' : error instanceof Error ? error.message : String(error)
+    return { text: `옮기지 못했습니다: ${reason}`, isError: true }
+  }
+}
+
+/** 폴더를 만든다. 상위 폴더도 함께 만들고, 이미 있으면 그대로 성공한다. */
+export async function createDirectory(target: string): Promise<ToolResult> {
+  if (target === '') return { text: 'path 가 필요합니다.', isError: true }
+  try {
+    await fs.promises.mkdir(target, { recursive: true })
+    return { text: `폴더를 만들었습니다: ${target}`, isError: false }
+  } catch (error) {
+    return { text: `폴더를 만들지 못했습니다: ${error instanceof Error ? error.message : String(error)}`, isError: true }
+  }
+}
+
+/**
+ * 가드가 확정하고 사용자가 고른 옮기기 계획(plan.moves)을 그대로 실행한다. 목록에 없는 파일은 건드리지 않는다.
+ * 같은 이름의 파일이 이미 있으면 덮어쓰지 않고 건너뛴다.
+ */
+export async function moveFiles(plan: MovePlan, signal: AbortSignal): Promise<ToolResult> {
+  const skipped: string[] = []
+  const failed: string[] = []
+  let moved = 0
+  let stopped = false
+  if (plan.moves.length > 0) {
+    try {
+      await fs.promises.mkdir(plan.destination, { recursive: true })
+    } catch (error) {
+      return { text: `옮겨 넣을 폴더를 만들지 못했습니다: ${error instanceof Error ? error.message : String(error)}`, isError: true }
+    }
+  }
+  for (const move of plan.moves) {
+    if (signal.aborted) {
+      stopped = true
+      break
+    }
+    const name = path.basename(move.source)
+    try {
+      if (await pathExists(move.destination)) {
+        skipped.push(name)
+        continue
+      }
+      await moveOne(move.source, move.destination)
+      moved++
+    } catch (error) {
+      failed.push(`${name} (${error instanceof Error ? error.message : String(error)})`)
+    }
+  }
+  // 한 폴더에서 골랐는데 맞는 파일이 없다: 하위 폴더나 다른 곳에 있을 수 있으니 찾아보게 한다.
+  // 실측(gemma4:e4b): "회의록 파일 바탕화면으로 옮겨줘" 에 문서 폴더 바로 아래에서만 골라 보고 "찾을 수 없어서 옮기지 못했습니다" 로 끝냈다 (회의록은 문서\회사 에 있었다).
+  const nothing =
+    plan.from !== undefined
+      ? `옮길 파일이 없습니다: ${plan.from} 폴더 바로 아래에는 맞는 파일이 없습니다. 하위 폴더나 다른 폴더에 있을 수 있으니, search_files 로 찾은 다음 찾은 경로를 sources 에 넣어 move_files 를(하나면 move_file 을) 다시 호출하세요.`
+      : '옮길 파일이 없습니다 (맞는 파일이 없거나 이미 그 폴더에 있습니다).'
+  const lines = [moved > 0 ? `파일 ${moved}개를 ${plan.destination} 폴더로 옮겼습니다.` : plan.moves.length === 0 ? nothing : '옮긴 파일이 없습니다.']
+  if ((plan.excluded ?? 0) > 0) lines.push(`사용자가 목록에서 빼서 옮기지 않고 그대로 둔 파일 ${plan.excluded}개 (전부 옮긴 것이 아닙니다)`)
+  if (skipped.length > 0) lines.push(`같은 이름의 파일이 이미 있어서 건너뜀 ${skipped.length}개: ${sample(skipped)}`)
+  if (failed.length > 0) lines.push(`옮기지 못함 ${failed.length}개: ${sample(failed, 3)}`)
+  if (plan.missing.length > 0) lines.push(`찾을 수 없어서 뺀 경로 ${plan.missing.length}개: ${sample(plan.missing, 3)}`)
+  if (plan.deferred > 0) lines.push(`한 번에 옮길 수 있는 수를 넘어 남겨 둔 파일 ${plan.deferred}개 (같은 말로 한 번 더 실행하면 옮겨집니다)`)
+  if (stopped) lines.push('사용자가 중단해서 여기까지만 옮겼습니다.')
+  return { text: lines.join('\n'), isError: moved === 0 && failed.length > 0 }
+}
+
 /**
  * 가드가 확정한 정리 계획(plan.moves)을 그대로 실행한다. 목록에 없는 파일은 건드리지 않는다.
  * 같은 이름의 파일이 이미 있으면 덮어쓰지 않고 건너뛴다.
@@ -270,6 +359,7 @@ export async function organizeFiles(plan: OrganizePlan, signal: AbortSignal): Pr
   for (const [folder, count] of moved) lines.push(`- ${folderName(folder)} 폴더: ${count}개`)
   if (skipped.length > 0) lines.push(`같은 이름의 파일이 이미 있어서 건너뜀 ${skipped.length}개: ${sample(skipped)}`)
   if (failed.length > 0) lines.push(`옮기지 못함 ${failed.length}개: ${sample(failed, 3)}`)
+  if ((plan.excluded ?? 0) > 0) lines.push(`사용자가 목록에서 빼서 옮기지 않고 그대로 둔 파일 ${plan.excluded}개 (전부 옮긴 것이 아닙니다)`)
   if (plan.unmatched > 0) lines.push(`어느 규칙에도 해당하지 않아 그대로 둔 파일 ${plan.unmatched}개: ${sample(plan.unmatchedSamples, 8)}`)
   if (plan.deferred > 0) lines.push(`한 번에 옮길 수 있는 수를 넘어 남겨 둔 파일 ${plan.deferred}개 (같은 규칙으로 한 번 더 실행하면 옮겨집니다)`)
   if (stopped) lines.push('사용자가 중단해서 여기까지만 옮겼습니다.')
@@ -444,6 +534,36 @@ function createImageTools(image: ImageRunner | undefined): BuiltinTool[] {
   ]
 }
 
+/**
+ * 문서 내용에서 찾기. 실행부가 주어졌을 때만 만들고, 임베딩 모델을 쓸 수 있을 때만 모델에게 보여 준다.
+ * 경로 인자가 없다: 색인에는 가드가 읽어도 된다고 한 파일만 들어 있고, 결과는 돌려주기 전에 다시 확인한다 (knowledge.ts).
+ */
+function createKnowledgeTools(knowledge: KnowledgeRunner | undefined): BuiltinTool[] {
+  if (!knowledge) return []
+  return [
+    {
+      name: 'search_documents',
+      source: 'builtin',
+      traits: { readOnly: true, destructive: false },
+      description:
+        '이 컴퓨터의 문서(PDF·한글·워드·엑셀·파워포인트·txt)를 미리 읽어 둔 것에서, 내용으로 관련된 대목을 찾는다. 어느 파일에 적혀 있는지 모르는 내용을 물을 때, "○○에 대한 문서"·"○○라고 적힌 파일"을 찾을 때 쓴다 (파일 이름으로 찾는 것은 search_files).',
+      parameters: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', description: '찾을 내용. 사용자가 궁금해하는 것을 그대로 적는다. 예: "견적 유효기간", "지붕 수리는 언제 하기로 했는지"' },
+          name: { type: 'string', description: '특정 파일 안에서만 찾을 때 그 파일 이름의 일부. 예: "계약서". 모든 문서에서 찾을 때는 넣지 않는다.' }
+        },
+        required: ['query']
+      },
+      enabled: () => knowledge.available(),
+      run(args, signal) {
+        if (!knowledge.available()) return Promise.resolve({ text: '지금은 문서 내용으로 찾을 수 없습니다 (임베딩 모델이 준비되지 않았습니다). 파일 이름으로 찾으려면 search_files 를 쓰세요.', isError: true })
+        return knowledge.search(String(args.query ?? ''), typeof args.name === 'string' ? args.name : '', signal)
+      }
+    }
+  ]
+}
+
 export function createBuiltinTools(deps: BuiltinDependencies): BuiltinTool[] {
   const shellName = deps.platform === 'win32' ? 'Windows PowerShell' : 'sh'
   const now = deps.now ?? ((): Date => new Date())
@@ -506,6 +626,7 @@ export function createBuiltinTools(deps: BuiltinDependencies): BuiltinTool[] {
         })
       }
     },
+    ...createKnowledgeTools(deps.knowledge),
     {
       name: 'get_file_info',
       source: 'builtin',
@@ -557,6 +678,64 @@ export function createBuiltinTools(deps: BuiltinDependencies): BuiltinTool[] {
       },
       run(args) {
         return listDirectory(String(args.path ?? ''), parseDays(args.days), now())
+      }
+    },
+    {
+      name: 'move_file',
+      source: 'builtin',
+      traits: { readOnly: false, destructive: true },
+      description:
+        '파일·폴더 하나를 옮기거나 이름을 바꾼다. destination 은 새 이름까지 포함한 전체 경로이고, 그 자리에 이미 있으면 옮기지 않는다. 폴더는 없으면 만든다. 여러 개를 옮길 때는 move_files 를 쓴다. 사용자가 승인해야 실행된다.',
+      parameters: {
+        type: 'object',
+        properties: {
+          source: { type: 'string', description: '옮길 파일·폴더의 절대 경로' },
+          destination: { type: 'string', description: '옮긴 뒤의 절대 경로 (새 이름까지)' }
+        },
+        required: ['source', 'destination']
+      },
+      run(args) {
+        return moveFile(String(args.source ?? ''), String(args.destination ?? ''))
+      }
+    },
+    {
+      name: 'move_files',
+      source: 'builtin',
+      traits: { readOnly: false, destructive: true },
+      description:
+        '파일 여러 개를 한 폴더로 한꺼번에 옮긴다. 파일을 둘 이상 옮길 때는 move_file 을 되풀이하지 말고 이것을 한 번만 쓴다. ' +
+        '한 폴더 안에서 고를 때는 path 와 pattern 을, 찾은 파일들을 옮길 때는 sources 를 준다. ' +
+        '옮길 파일의 목록이 승인 버튼과 함께 사용자에게 보이고, 사용자가 거기서 옮길 것을 고른다.',
+      parameters: {
+        type: 'object',
+        properties: {
+          destination: { type: 'string', description: '옮겨 넣을 폴더의 절대 경로. 없으면 만든다.' },
+          path: { type: 'string', description: '파일을 고를 폴더의 절대 경로. 이 폴더 바로 아래의 파일 가운데 pattern 에 맞는 것을 옮긴다.' },
+          pattern: {
+            type: 'string',
+            description: 'path 와 함께 쓴다. 옮길 파일의 종류나 이름 패턴. 예: "사진", "동영상", "*.pdf", "보고서*", "jpg, png". 그 폴더의 파일을 전부 옮기려면 "*".'
+          },
+          sources: { type: 'array', items: { type: 'string' }, description: 'path 대신 쓴다. 옮길 파일들의 절대 경로 (찾기 결과에 나온 경로 그대로).' }
+        },
+        required: ['destination']
+      },
+      run(args, signal) {
+        // 인자는 가드가 만들고 사용자가 고른 옮기기 계획이다 (guard.ts evaluateMoveFiles · reviseMoves)
+        return moveFiles(args as unknown as MovePlan, signal)
+      }
+    },
+    {
+      name: 'create_directory',
+      source: 'builtin',
+      traits: { readOnly: false, destructive: false },
+      description: '폴더를 만든다. 상위 폴더도 함께 만들고, 이미 있으면 그대로 성공한다.',
+      parameters: {
+        type: 'object',
+        properties: { path: { type: 'string', description: '만들 폴더의 절대 경로' } },
+        required: ['path']
+      },
+      run(args) {
+        return createDirectory(String(args.path ?? ''))
       }
     },
     {

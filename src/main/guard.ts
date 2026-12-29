@@ -19,6 +19,7 @@ import path from 'node:path'
 import { isEmailAddress, MAIL_BODY_MAX, MAIL_MAX_RECIPIENTS, MAIL_SUBJECT_MAX } from '@shared/mail'
 import { deviceName } from '@shared/platform'
 import type { ApprovalEdits } from '@shared/types'
+import { extensionsOfKind, FILE_KINDS } from './fileKinds'
 import { parseForecastDays } from './weather'
 import { SEARCH_QUERY_MAX } from './webSearch'
 
@@ -33,9 +34,11 @@ export class GuardError extends Error {
 }
 
 /**
- * 경로 권한은 세 겹이다. 안쪽일수록 좁다.
+ * 경로 권한은 네 겹이다. 안쪽일수록 좁다.
  *   읽기        readEverywhere 면 이 PC 의 디스크 전체(readBlocked 제외), 아니면 allowedDirectories 안
- *   정리        allowedDirectories 안 — 옮기기 · 폴더 만들기 · 휴지통
+ *   옮기기      moveEverywhere 면 읽을 수 있는 곳 가운데 시스템 · 프로그램 폴더(moveBlocked)를 뺀 전체, 아니면 allowedDirectories 안
+ *               — 옮기기 · 이름 바꾸기 · 폴더 만들기 · 폴더 정리
+ *   정리        allowedDirectories 안 — 휴지통
  *   새로 만들기  outputDirectories 안 — 파일 쓰기 · 복사해 넣기 · 셸 명령
  */
 export interface GuardPolicy {
@@ -47,6 +50,12 @@ export interface GuardPolicy {
   readEverywhere?: boolean
   /** readEverywhere 여도 읽지 않는 곳 (비밀번호·인증 키 보관소). 정규화된 절대 경로 */
   readBlocked?: string[]
+  /** 참이면 파일을 옮기고 폴더를 만드는 일을 이 PC 의 어느 폴더에서든 할 수 있다 (moveBlocked · readBlocked 제외) */
+  moveEverywhere?: boolean
+  /** moveEverywhere 여도 그 안의 것을 옮기지 않는 곳 (운영체제 · 프로그램 · 앱 데이터 폴더). 정규화된 절대 경로 */
+  moveBlocked?: string[]
+  /** 그 안의 파일은 옮겨도, 폴더 자체는 옮기지 않는 곳 (홈 폴더 · 바탕화면 · 문서 · 다운로드 따위). 정규화된 절대 경로 */
+  movePinned?: string[]
   requireApprovalFor: string[]
   blockedCommands: string[]
   /** 인터넷을 쓰는 도구(날씨·검색·메일)의 정책. 없으면 셋 다 꺼진 것으로 본다 */
@@ -66,7 +75,7 @@ export interface InternetPolicy {
 }
 
 /** 경로 인자가 쓰이는 용도 */
-export type PathRole = 'read' | 'manage' | 'create'
+export type PathRole = 'read' | 'move' | 'manage' | 'create'
 
 export interface ToolCall {
   name: string
@@ -384,15 +393,66 @@ export function checkPathScope(resolved: string, role: PathRole, policy: GuardPo
     return null
   }
 
+  if (role === 'move') {
+    if (isPathAllowed(resolved, manage)) return null
+    if (!policy.moveEverywhere) {
+      if (!policy.readEverywhere) return outside
+      return `읽기만 할 수 있는 위치입니다: ${shown} (파일을 옮길 수 있는 폴더: ${manage.join(', ')})`
+    }
+    if (!isLocalDiskPath(resolved)) return `이 ${DEVICE} 밖(네트워크·장치)의 경로로는 옮길 수 없습니다: ${shown}`
+    if ((policy.readBlocked ?? []).some((blocked) => isReadBlocked(resolved, blocked))) {
+      return `비밀번호나 인증 정보가 보관된 곳이라 건드리지 않습니다: ${shown}`
+    }
+    if ((policy.moveBlocked ?? []).some((blocked) => isReadBlocked(resolved, blocked))) {
+      return `운영체제나 프로그램이 쓰는 곳이라 옮기지 않습니다: ${shown}`
+    }
+    return null
+  }
+
   if (role === 'manage') {
     if (isPathAllowed(resolved, manage)) return null
     if (!policy.readEverywhere) return outside
-    return `읽기만 할 수 있는 위치입니다: ${shown} (파일을 옮기거나 지울 수 있는 폴더: ${manage.join(', ')})`
+    return `읽기만 할 수 있는 위치입니다: ${shown} (파일을 지울 수 있는 폴더: ${manage.join(', ')})`
   }
 
   if (isPathAllowed(resolved, create)) return null
   if (!policy.readEverywhere && !isPathAllowed(resolved, manage)) return outside
   return `새 파일은 ${create.join(', ')} 안에만 만들 수 있습니다 (요청한 경로: ${shown})`
+}
+
+/**
+ * 옮기기 범위를 넓혀도(moveEverywhere) 그 안의 것은 옮기지 않는 곳: 운영체제 · 설치된 프로그램 · 앱 데이터.
+ * 여기의 파일을 옮기면 Windows 나 프로그램이 망가진다. 설정으로 바꿀 수 없다.
+ */
+export function defaultMoveBlocked(platform: NodeJS.Platform, home: string, env: NodeJS.ProcessEnv = process.env): string[] {
+  if (platform === 'win32') {
+    const drive = (env.SystemDrive ?? 'C:') + '\\'
+    return [
+      env.SystemRoot ?? path.join(drive, 'Windows'),
+      env.ProgramFiles ?? path.join(drive, 'Program Files'),
+      env['ProgramFiles(x86)'] ?? path.join(drive, 'Program Files (x86)'),
+      env.ProgramData ?? path.join(drive, 'ProgramData'),
+      path.join(drive, '$Recycle.Bin'),
+      path.join(drive, 'System Volume Information'),
+      path.join(home, 'AppData')
+    ]
+  }
+  if (platform === 'darwin') {
+    return ['/System', '/Library', '/Applications', '/usr', '/bin', '/sbin', '/private', '/opt', '/cores', '/dev', path.join(home, 'Library')]
+  }
+  return ['/bin', '/boot', '/dev', '/etc', '/lib', '/lib64', '/opt', '/proc', '/root', '/run', '/sbin', '/sys', '/usr', '/var']
+}
+
+/**
+ * 이 항목 자체를 옮겨도 되는가 (경로가 옮기기 범위 안인지는 checkPathScope 가 따로 본다). 되면 null, 아니면 이유.
+ * 드라이브 · 홈 폴더와 그 위의 폴더, 바탕화면 · 문서 같은 고정된 폴더, 허용 폴더는 그 안의 파일만 옮기고 폴더째로는 옮기지 않는다.
+ */
+function checkMovable(resolved: string, policy: GuardPolicy, home: string, shown: string = resolved): string | null {
+  const pinned = [home, ...(policy.movePinned ?? []), ...trustedRoots(policy)]
+  if (path.parse(resolved).root === resolved || pinned.some((dir) => isInside(dir, resolved))) {
+    return `이 폴더는 통째로 옮길 수 없습니다 (그 안의 파일은 옮길 수 있습니다): ${shown}`
+  }
+  return null
 }
 
 /**
@@ -463,17 +523,20 @@ const PATH_ARGUMENTS: Record<string, Readonly<Record<string, PathRole>>> = {
   list_directory_with_sizes: { path: 'read' },
   directory_tree: { path: 'read' },
   search_files: { path: 'read' },
+  // 읽어 둔 문서의 내용에서 찾는다 (knowledge/). 경로 인자가 없다: name 은 색인에 든 파일을 이름으로 좁히는 글일 뿐 열어 보는 경로가 아니고,
+  // 색인에는 읽기 범위 안의 파일만 들어가며, 찾은 결과는 돌려주기 전에 canRead 로 다시 묻는다
+  search_documents: {},
   get_file_info: { path: 'read' },
   write_file: { path: 'create' },
   append_file: { path: 'create' },
   edit_file: { path: 'create' },
   // 읽을 수 있는 어느 파일이든, 새 파일을 만들 수 있는 폴더로 복사해 올 수 있다
   copy_file: { source: 'read', destination: 'create' },
-  create_directory: { path: 'manage' },
+  create_directory: { path: 'move' },
   delete_file: { path: 'manage' },
   delete_directory: { path: 'manage' },
-  // 옮기면 원래 자리에서 사라지므로 양쪽 모두 정리할 수 있는 폴더여야 한다
-  move_file: { source: 'manage', destination: 'manage' }
+  // 옮기면 원래 자리에서 사라지므로 양쪽 모두 옮길 수 있는 곳이어야 한다
+  move_file: { source: 'move', destination: 'move' }
 }
 
 /** 알려지지 않은 도구라도 이름에 이런 단어가 든 인자는 경로일 수 있다고 보고 검사한다. (filePath, output_dir …) */
@@ -756,15 +819,8 @@ const ORGANIZE_MAX_RULES = 40
 /** 정리 대상에서 빼는 시스템 파일 (Windows 의 desktop.ini · thumbs.db, macOS 의 .DS_Store · .localized) */
 const ORGANIZE_SKIPPED = new Set(['desktop.ini', 'thumbs.db', '.ds_store', '.localized'])
 
-/** 규칙을 주지 않았을 때의 기본 분류: "종류별로 정리해줘" 한마디로 빠짐없이 나뉘도록 흔한 확장자를 미리 묶어 둔다. */
-export const DEFAULT_ORGANIZE_RULES: readonly { folder: string; pattern: string }[] = [
-  { folder: '사진', pattern: 'jpg, jpeg, png, gif, bmp, webp, heic, heif, svg, tif, tiff, ico, psd, raw' },
-  { folder: '동영상', pattern: 'mp4, mkv, avi, mov, wmv, webm, flv, m4v' },
-  { folder: '음악', pattern: 'mp3, wav, flac, m4a, aac, ogg, wma' },
-  { folder: '문서', pattern: 'pdf, doc, docx, hwp, hwpx, xls, xlsx, ppt, pptx, pages, numbers, key, txt, md, csv, rtf, odt, ods, odp, epub, json, xml' },
-  { folder: '압축 파일', pattern: 'zip, 7z, rar, tar, gz, tgz, bz2, xz, alz, egg' },
-  { folder: '설치 파일', pattern: 'exe, msi, msix, apk, dmg, pkg, iso, deb, rpm' }
-]
+/** 규칙을 주지 않았을 때의 기본 분류: "종류별로 정리해줘" 한마디로 빠짐없이 나뉘도록 흔한 확장자를 미리 묶어 둔다 (fileKinds.ts). */
+export const DEFAULT_ORGANIZE_RULES: readonly { folder: string; pattern: string }[] = FILE_KINDS.map((kind) => ({ folder: kind.folder, pattern: kind.extensions.join(', ') }))
 
 /**
  * 가드가 확정한 정리 계획. 승인 카드에 보이는 것도, 실제로 실행되는 것도 이 목록 그대로다.
@@ -780,6 +836,8 @@ export interface OrganizePlan {
   unmatchedSamples: string[]
   /** 한도(ORGANIZE_LIMIT)를 넘어 이번에는 옮기지 않는 파일 */
   deferred: number
+  /** 사용자가 승인 카드에서 빼서 옮기지 않는 파일 수 */
+  excluded?: number
 }
 
 /** "*.jpg, *.png" · ["jpg", ".png"] 같은 입력을 파일 이름 패턴 목록으로 다듬는다. 경로가 섞인 패턴은 거부한다. */
@@ -792,12 +850,15 @@ function parseOrganizePatterns(raw: unknown): string[] {
     .filter((piece) => piece !== '')
   if (tokens.length === 0) throw new GuardError('옮길 파일의 패턴(pattern)이 비어 있습니다')
   if (tokens.length > 60) throw new GuardError('패턴이 너무 많습니다')
-  return tokens.map((token) => {
+  return tokens.flatMap((token) => {
     if (/[\\/]/.test(token) || token.includes('..') || token.includes('\0')) {
       throw new GuardError(`패턴에는 폴더 경로를 쓸 수 없습니다: ${token}`)
     }
+    // "사진" · "동영상 파일" 처럼 종류를 가리키는 말은 그 종류의 확장자들로 푼다
+    const kind = extensionsOfKind(token)
+    if (kind !== null) return kind.map((extension) => `*.${extension}`)
     // "jpg" · ".jpg" 는 확장자로 본다
-    return /^\.?[a-z0-9]{1,8}$/i.test(token) ? `*.${token.replace(/^\./, '')}` : token
+    return [/^\.?[a-z0-9]{1,8}$/i.test(token) ? `*.${token.replace(/^\./, '')}` : token]
   })
 }
 
@@ -813,14 +874,15 @@ function organizePatternToMatcher(pattern: string): (name: string) => boolean {
 
 /**
  * organize_files: 규칙(패턴 → 폴더)을 검증하고, 폴더를 읽어 "어떤 파일을 어디로 옮길지"를 확정한다.
- *  - 정리할 폴더와 모든 대상 폴더는 허용 폴더 안이어야 한다.
+ *  - 정리할 폴더와 모든 대상 폴더는 옮길 수 있는 곳이어야 한다 (checkPathScope 의 'move').
  *  - 폴더 바로 아래의 일반 파일만 옮긴다 (하위 폴더·심볼릭 링크는 건드리지 않는다).
  */
 function evaluateOrganize(call: ToolCall, policy: GuardPolicy, home: string): GuardDecision {
   try {
     const pathInput = call.args.path ?? call.args.directory ?? call.args.source
     const dir = resolveSafePath(pathInput, policy.allowedDirectories[0], home, trustedRoots(policy))
-    if (!isPathAllowed(dir, policy.allowedDirectories)) throw new GuardError(`허용된 폴더 밖의 경로입니다: ${String(pathInput)}`)
+    const refusal = checkPathScope(dir, 'move', policy, String(pathInput))
+    if (refusal !== null) throw new GuardError(refusal)
 
     let rawRules: unknown = call.args.rules
     if (typeof rawRules === 'string' && rawRules.trim() !== '') {
@@ -840,9 +902,8 @@ function evaluateOrganize(call: ToolCall, policy: GuardPolicy, home: string): Gu
       const folderInput = rule.folder ?? rule.destination ?? rule.to
       // 폴더 이름만 주면 정리할 폴더 바로 아래에 만든다
       const folder = resolveSafePath(folderInput, dir, home, trustedRoots(policy))
-      if (!isPathAllowed(folder, policy.allowedDirectories)) {
-        throw new GuardError(`허용된 폴더 밖으로는 옮길 수 없습니다: ${String(folderInput)}`)
-      }
+      const outside = checkPathScope(folder, 'move', policy, String(folderInput))
+      if (outside !== null) throw new GuardError(outside)
       const patterns = parseOrganizePatterns(rule.pattern ?? rule.patterns ?? rule.extensions ?? rule.extension)
       return { folder, patterns, matchers: patterns.map(organizePatternToMatcher), count: 0 }
     })
@@ -880,6 +941,145 @@ function evaluateOrganize(call: ToolCall, policy: GuardPolicy, home: string): Gu
   } catch (error) {
     return { action: 'block', reason: error instanceof GuardError ? error.message : '정리 규칙을 확인할 수 없습니다' }
   }
+}
+
+// ───────────────────────────── 여러 파일 옮기기 (move_files) ─────────────────────────────
+
+/**
+ * 가드가 확정한 옮기기 계획. 승인 카드에 보이는 것도(사용자가 여기서 옮길 파일을 고른다), 실제로 실행되는 것도 이 목록이다.
+ * 모델이 준 것은 "어느 폴더의 어떤 이름" 또는 경로들뿐이고, 어떤 파일이 어디로 가는지는 가드가 디스크를 보고 정한다.
+ */
+export interface MovePlan {
+  /** 옮겨 넣을 폴더 */
+  destination: string
+  moves: { source: string; destination: string }[]
+  /** 한 폴더에서 이름으로 골랐을 때 그 폴더 */
+  from?: string
+  /** 한도(ORGANIZE_LIMIT)를 넘어 이번에는 옮기지 않는 파일 */
+  deferred: number
+  /** 경로로 받았지만 없어서 뺀 것 */
+  missing: string[]
+  /** 사용자가 승인 카드에서 빼서 옮기지 않는 파일 수 */
+  excluded?: number
+}
+
+/** 모델이 경로 목록을 여러 꼴로 줄 수 있다: 배열 · JSON 글 · 줄바꿈으로 나눈 글 */
+function pathList(raw: unknown): string[] {
+  if (Array.isArray(raw)) return raw.filter((item): item is string => typeof item === 'string' && item.trim() !== '').map((item) => item.trim())
+  if (typeof raw !== 'string' || raw.trim() === '') return []
+  const text = raw.trim()
+  if (text.startsWith('[')) {
+    try {
+      return pathList(JSON.parse(text))
+    } catch {
+      // 아래에서 줄 단위로 읽는다
+    }
+  }
+  return text
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line !== '')
+}
+
+/**
+ * move_files: 여러 파일을 한 폴더로 옮기는 계획을 확정한다.
+ *  - sources(경로들)를 주면 그 파일 · 폴더를, 아니면 path 폴더 바로 아래에서 이름이 pattern 에 맞는 파일을 고른다.
+ *  - 옮길 것과 옮겨 넣을 폴더는 모두 옮길 수 있는 곳이어야 한다. 통째로 옮기면 안 되는 폴더(홈 · 바탕화면 등)는 뺀다.
+ *  - 승인 카드에서 사용자가 일부를 뺄 수 있다 (reviseMoves).
+ */
+function evaluateMoveFiles(call: ToolCall, policy: GuardPolicy, home: string): GuardDecision {
+  try {
+    const base = policy.allowedDirectories[0]
+    const roots = trustedRoots(policy)
+    const scope = (resolved: string, shown: unknown): void => {
+      const refusal = checkPathScope(resolved, 'move', policy, String(shown))
+      if (refusal !== null) throw new GuardError(refusal)
+    }
+    const destinationInput = firstArgument(call.args, ['destination', 'to', 'folder', 'target'])
+    if (destinationInput === undefined) throw new GuardError('옮겨 넣을 폴더(destination)가 없습니다')
+    const destination = resolveSafePath(destinationInput, base, home, roots)
+    scope(destination, destinationInput)
+    try {
+      if (!fs.statSync(destination).isDirectory()) throw new GuardError(`옮겨 넣을 곳이 폴더가 아니라 파일입니다: ${String(destinationInput)}`)
+    } catch (error) {
+      if (error instanceof GuardError) throw error
+      // 아직 없는 폴더는 옮길 때 만든다
+    }
+
+    const plan: MovePlan = { destination, moves: [], deferred: 0, missing: [] }
+    const taken = new Set<string>()
+    const add = (source: string): void => {
+      const target = path.join(destination, path.basename(source))
+      if (isInside(source, target) && isInside(target, source)) return // 이미 그 폴더에 있다
+      if (isInside(destination, source)) return // 폴더를 자기 안으로는 옮길 수 없다
+      if (taken.has(source)) return
+      taken.add(source)
+      if (plan.moves.length >= ORGANIZE_LIMIT) plan.deferred++
+      else plan.moves.push({ source, destination: target })
+    }
+
+    const sources = pathList(firstArgument(call.args, ['sources', 'files', 'paths']))
+    if (sources.length > 0) {
+      if (sources.length > ORGANIZE_LIMIT * 2) throw new GuardError('옮길 파일이 너무 많습니다')
+      for (const input of sources) {
+        const source = resolveSafePath(input, base, home, roots)
+        scope(source, input)
+        const pinned = checkMovable(source, policy, home, input)
+        if (pinned !== null) throw new GuardError(pinned)
+        if (!fs.existsSync(source)) {
+          plan.missing.push(input)
+          continue
+        }
+        add(source)
+      }
+    } else {
+      const pathInput = firstArgument(call.args, ['path', 'from', 'directory', 'source'])
+      if (pathInput === undefined) throw new GuardError('옮길 파일의 경로들(sources)이나, 파일을 고를 폴더(path)가 필요합니다')
+      const dir = resolveSafePath(pathInput, base, home, roots)
+      scope(dir, pathInput)
+      const rawPattern = firstArgument(call.args, ['pattern', 'patterns', 'name', 'extension', 'extensions'])
+      // 패턴이 없거나 "*" · "전부" 면 그 폴더의 파일 전부
+      const everything = rawPattern === undefined || (typeof rawPattern === 'string' && /^(\*|\*\.\*|전부|모두|모든\s?파일|all)$/i.test(rawPattern.trim()))
+      const matchers = everything ? [] : parseOrganizePatterns(rawPattern).map(organizePatternToMatcher)
+      let entries: fs.Dirent[]
+      try {
+        entries = fs.readdirSync(dir, { withFileTypes: true })
+      } catch {
+        throw new GuardError(`폴더를 열 수 없습니다: ${String(pathInput)}`)
+      }
+      plan.from = dir
+      for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+        if (!entry.isFile() || ORGANIZE_SKIPPED.has(entry.name.toLowerCase())) continue
+        if (!everything && !matchers.some((matches) => matches(entry.name))) continue
+        add(path.join(dir, entry.name))
+      }
+    }
+
+    // 옮길 것이 없으면 아무 일도 일어나지 않으므로 승인을 묻지 않는다.
+    return { action: plan.moves.length > 0 ? 'ask' : 'allow', args: { ...plan } }
+  } catch (error) {
+    return { action: 'block', reason: error instanceof GuardError ? error.message : '옮길 파일을 확인할 수 없습니다' }
+  }
+}
+
+/**
+ * 승인 카드에서 사용자가 뺀 파일을 계획에서 덜어 낸다 (move_files · organize_files).
+ * 카드에서 오는 것은 "뺄 줄 번호"뿐이고, 남는 것은 가드가 처음에 확정한 목록의 일부다 — 새 경로가 끼어들 수 없다.
+ */
+function reviseMoves(shown: Record<string, unknown>, edits: ApprovalEdits | undefined): GuardDecision {
+  const moves = Array.isArray(shown.moves) ? (shown.moves as { source: string; destination: string }[]) : []
+  const skipped = new Set(
+    (edits?.skip ?? '')
+      .split(',')
+      .map((piece) => piece.trim())
+      .filter((piece) => /^\d{1,6}$/.test(piece))
+      .map(Number)
+      .filter((index) => index < moves.length)
+  )
+  if (skipped.size === 0) return { action: 'allow', args: shown }
+  const kept = moves.filter((_, index) => !skipped.has(index))
+  if (kept.length === 0) return { action: 'block', reason: '옮길 파일을 하나도 고르지 않아서 옮기지 않았습니다' }
+  return { action: 'allow', args: { ...shown, moves: kept, excluded: skipped.size } }
 }
 
 // ───────────────────────────── 인터넷 도구 (날씨 · 검색 · 메일) ─────────────────────────────
@@ -1006,12 +1206,18 @@ export function evaluateToolCall(call: ToolCall, policy: GuardPolicy, traits?: T
 
   if (call.name === 'run_shell') return evaluateShell(call, policy, home)
   if (call.name === 'organize_files') return evaluateOrganize(call, policy, home)
+  if (call.name === 'move_files') return evaluateMoveFiles(call, policy, home)
   if (call.name === 'get_weather') return evaluateWeather(call, policy)
   if (call.name === 'web_search') return evaluateSearch(call, policy)
   if (call.name === 'send_email') return evaluateEmail(call, policy)
 
   const checked = checkPathArguments(call, policy, home, traits)
   if (!checked.ok) return { action: 'block', reason: checked.reason }
+  // 통째로 옮기면 안 되는 폴더(드라이브 · 홈 · 바탕화면 · 허용 폴더 따위)는 옮기기의 원본이 될 수 없다
+  if (call.name === 'move_file' && typeof checked.args.source === 'string') {
+    const pinned = checkMovable(checked.args.source, policy, home, String(call.args.source))
+    if (pinned !== null) return { action: 'block', reason: pinned }
+  }
 
   const needsApproval =
     policy.requireApprovalFor.includes(call.name) ||
@@ -1051,7 +1257,7 @@ interface ApprovalAnswer {
 function readEdits(input: unknown): ApprovalEdits | undefined {
   if (input === null || typeof input !== 'object' || Array.isArray(input)) return undefined
   const edits: ApprovalEdits = {}
-  for (const field of ['from', 'subject', 'body'] as const) {
+  for (const field of ['from', 'subject', 'body', 'skip'] as const) {
     const value = (input as Record<string, unknown>)[field]
     if (typeof value === 'string') edits[field] = value
   }
@@ -1119,6 +1325,12 @@ export class Guard {
       if (call.name === 'send_email') {
         // 사용자가 카드에서 고른 계정 · 고친 글을 다시 판정한다. 통과한 인자만 티켓에 담긴다
         const revised = reviseEmail(decision.args, answer.edits, this.policy)
+        if (revised.action === 'block') return { status: 'blocked', reason: revised.reason }
+        args = revised.args
+      }
+      if (call.name === 'move_files' || call.name === 'organize_files') {
+        // 사용자가 카드에서 뺀 파일을 덜어 낸다. 남는 것은 처음에 확정한 목록의 일부뿐이다
+        const revised = reviseMoves(decision.args, answer.edits)
         if (revised.action === 'block') return { status: 'blocked', reason: revised.reason }
         args = revised.args
       }

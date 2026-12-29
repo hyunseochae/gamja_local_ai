@@ -89,6 +89,10 @@ export function describeTool(name: string, args: Readonly<Record<string, unknown
     }
     case 'get_file_info':
       return { kind: 'info', title: '정보 확인', label: `${file} 정보 확인`, progress: `${file} 정보 확인하는 중...` }
+    case 'search_documents': {
+      const query = clip(String(args.query ?? ''), 24)
+      return { kind: 'search', title: '문서 내용 찾기', label: `"${query}" 내용 찾기`, progress: '문서 내용에서 찾는 중...' }
+    }
     case 'search_files': {
       const pattern = clip(text(args.pattern, '파일'), 20)
       return { kind: 'search', title: '파일 찾기', label: `"${pattern}" 찾기`, progress: `${folder} 폴더에서 찾는 중...` }
@@ -111,6 +115,12 @@ export function describeTool(name: string, args: Readonly<Record<string, unknown
       }
       const to = destination === '' ? '' : ` → ${clip(folderName(parentPath(destination)), 18)}`
       return { kind: 'move', title: '파일 옮기기', label: `${from}${to}`, progress: `${from} 옮기는 중...` }
+    }
+    case 'move_files': {
+      const count = Array.isArray(args.moves) ? args.moves.length : null
+      const to = clip(folderName(text(args.destination, '폴더')), 18)
+      const label = count === null ? `파일 여러 개 → ${to}` : count === 0 ? `옮길 파일 없음 → ${to}` : `파일 ${count}개 → ${to}`
+      return { kind: 'move', title: '여러 파일 옮기기', label, progress: `${to} 폴더로 옮기는 중...` }
     }
     case 'organize_files': {
       const count = Array.isArray(args.moves) ? args.moves.length : null

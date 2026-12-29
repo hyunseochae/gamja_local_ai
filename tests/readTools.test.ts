@@ -280,9 +280,47 @@ describe('이름으로 찾기 (search_files)', () => {
     for (let i = 0; i < 8; i++) file(`보고서 모음 ${i}/note.txt`)
     const result = await searchFiles(dir, '보고서', { now, canRead: () => true, limit: 5 })
     expect(result.text.split('\n')[0]).toContain('9개 찾음 (폴더 8개 · 파일 1개)')
-    const kinds = result.text.split('\n').slice(1, 6).map((line) => line.slice(0, 6))
+    // 다섯 개가 모두 같은 폴더에 있어서 폴더 경로는 한 번만 적힌다
+    expect(result.text.split('\n')[1]).toBe(`아래 5개는 모두 ${dir} 폴더 안에 있습니다:`)
+    const kinds = result.text.split('\n').slice(2, 7).map((line) => line.slice(0, 6))
     expect(kinds).toEqual(['[DIR] ', '[DIR] ', '[DIR] ', '[DIR] ', '[FILE]'])
     expect(result.text).toContain('나머지 4개는 생략')
+  })
+
+  it('한 폴더에서 여럿을 찾으면 폴더 경로는 한 번만 적고 이름만 늘어놓는다', async () => {
+    for (let i = 1; i <= 6; i++) file(`Downloads/IMG_000${i}.jpg`)
+    file('Pictures/여행/IMG_0099.jpg')
+    for (let i = 1; i <= 3; i++) file(`Desktop/IMG_100${i}.jpg`)
+    const result = await searchFiles(dir, '*.jpg', { now, canRead: () => true })
+    const lines = result.text.split('\n')
+    expect(lines[0]).toContain('10개 찾음 (파일 10개)')
+    expect(lines).toContain(`아래 6개는 모두 ${path.join(dir, 'Downloads')} 폴더 안에 있습니다:`)
+    // 묶인 것은 이름만 (경로를 되풀이하지 않는다)
+    expect(lines.filter((line) => /^\[FILE\] IMG_000\d\.jpg {2}\(/.test(line))).toHaveLength(6)
+    expect(result.text).not.toContain(path.join(dir, 'Downloads', 'IMG_0001.jpg'))
+    // 한 폴더에 서넛뿐이면 전과 같이 경로째 적는다 (모델이 그 경로를 그대로 다음 도구에 넘긴다)
+    expect(result.text).toContain(`[FILE] ${path.join(dir, 'Pictures', '여행', 'IMG_0099.jpg')}  (`)
+    expect(result.text).toContain(`[FILE] ${path.join(dir, 'Desktop', 'IMG_1002.jpg')}  (`)
+    expect(result.text).not.toContain(`${path.join(dir, 'Desktop')} 폴더 안에`)
+  })
+
+  it('한 폴더에 몰려 있어 짧게 적히는 목록은 40개를 넘어도 모두 보여 준다', async () => {
+    for (let i = 1; i <= 43; i++) file(`Downloads/IMG_${String(i).padStart(4, '0')}.jpg`)
+    const result = await searchFiles(dir, '사진', { now, canRead: () => true })
+    expect(result.text.split('\n')[0]).toContain('43개 찾음 (파일 43개)')
+    expect(result.text.match(/\[FILE\]/g)).toHaveLength(43)
+    expect(result.text).not.toContain('생략')
+    // 경로째 적던 때의 3분의 1 길이다 (43줄 × 경로)
+    expect(result.text.length).toBeLessThan(43 * 50 + 300)
+  })
+
+  it('여러 폴더에 흩어져 경로째 적히는 목록은 평소 개수(40개)까지만 보여 준다', async () => {
+    for (let i = 1; i <= 60; i++) file(`자료 모음 ${i}/분기 영업 보고서 최종본 ${i}.pdf`)
+    const result = await searchFiles(dir, '*.pdf', { now, canRead: () => true })
+    expect(result.text.split('\n')[0]).toContain('60개 찾음')
+    expect(result.text.match(/\[FILE\]/g)).toHaveLength(40)
+    expect(result.text).toContain('나머지 20개는 생략')
+    expect(result.text).not.toContain('폴더 안에 있습니다')
   })
 
   it('낱말이 모두 든 이름이 없으면 일부만 든 이름을 비슷한 것으로 보여 준다', async () => {

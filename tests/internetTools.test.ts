@@ -315,8 +315,8 @@ describe('메일은 승인 전까지 보내지 않는다', () => {
   })
 
   it('되물어도 떠밀지 않는 경우: 메일을 부탁하지 않았을 때 · 모르는 것을 물을 때 · 이미 한 번 떠밀었을 때', async () => {
-    const offered = harness([[{ content: '파일을 정리했어요. 결과를 메일로 보내드릴까요?' }]])
-    await offered.agent.run('다운로드 폴더 정리해줘')
+    const offered = harness([[{ content: '파일이 세 개 있어요. 목록을 메일로 보내드릴까요?' }]])
+    await offered.agent.run('다운로드 폴더에 뭐가 있어?')
     expect(offered.llm.seen).toHaveLength(1)
 
     const unknown = harness([[{ content: '어느 주소로 보낼까요?' }]])

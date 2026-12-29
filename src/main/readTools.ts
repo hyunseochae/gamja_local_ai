@@ -13,6 +13,7 @@ import path from 'node:path'
 import type { DocumentReader } from './documentReader'
 import { DOCUMENT_EXTENSIONS, sniffDocument } from './documents/extract'
 import { DOCUMENT_LIMIT_BYTES } from './documents/types'
+import { extensionsOfKind } from './fileKinds'
 import { formatDateTime, formatSize, formatWhen } from './fileFormat'
 import type { ReadWalk } from './guard'
 import { IMAGE_EXTENSIONS } from './imageTools'
@@ -31,7 +32,7 @@ export const READ_LIMIT_BYTES = 256 * 1024
 export const DOCUMENT_READ_CHARS = 32 * 1024
 
 /** 글로 풀 수 있으면 문자열, 이진 파일이면 null. UTF-8 · UTF-16(BOM) · EUC-KR(옛 한글 메모장 파일)을 알아본다. */
-function decodeText(buffer: Buffer): string | null {
+export function decodeText(buffer: Buffer): string | null {
   if (buffer.length >= 3 && buffer[0] === 0xef && buffer[1] === 0xbb && buffer[2] === 0xbf) return buffer.subarray(3).toString('utf8')
   if (buffer.length >= 2 && buffer[0] === 0xff && buffer[1] === 0xfe) return buffer.subarray(2).toString('utf16le')
   if (buffer.length >= 2 && buffer[0] === 0xfe && buffer[1] === 0xff) return new TextDecoder('utf-16be').decode(buffer.subarray(2))
@@ -176,8 +177,16 @@ export async function readTextFile(
 
 // ───────────────────────────── 이름으로 찾기 ─────────────────────────────
 
-/** 찾기 결과로 보여 주는 최대 개수 */
+/** 찾기 결과로 보여 주는 개수 */
 export const SEARCH_LIMIT = 40
+/**
+ * 한 폴더에 몰려 있어 짧게 적히는 목록(이름만 늘어놓는다)은 이만큼까지 보여 준다. 글이 SEARCH_TEXT_BUDGET 자를 넘으면 SEARCH_LIMIT 까지 줄인다.
+ * "다운로드에서 사진 파일 모두 찾아줘" 처럼 한 폴더의 것을 통째로 보려는 물음에 "43개 중 40개만" 보여 주지 않으려는 것이다.
+ */
+const SEARCH_WIDE_LIMIT = 100
+const SEARCH_TEXT_BUDGET = 3200
+/** 한 폴더에서 이만큼 넘게 찾았으면, 그 폴더의 것은 폴더 경로를 한 번만 적고 이름만 늘어놓는다 */
+const GROUP_FROM = 4
 const SEARCH_COLLECT_LIMIT = 400
 const SEARCH_BUDGET_MS = 6000
 /**
@@ -209,7 +218,7 @@ const MAC_SKIPPED_PATHS = ['/System', '/Library', '/Applications', '/Volumes', '
 const MAC_PACKAGE = /\.(app|framework|bundle|plugin|kext|photoslibrary|musiclibrary|tvlibrary)$/i
 
 /** 찾을 때 그 폴더 안으로 내려가도 되는지 판별하는 함수를 만든다. (숨김 폴더 · 시스템 폴더 · 앱 데이터는 내려가지 않는다) */
-function descendFilter(platform: NodeJS.Platform, home: string): (full: string, name: string) => boolean {
+export function descendFilter(platform: NodeJS.Platform, home: string): (full: string, name: string) => boolean {
   const names = new Set(['node_modules', ...(SEARCH_SKIPPED_NAMES[platform] ?? [])])
   const paths = new Set(platform === 'darwin' ? [...MAC_SKIPPED_PATHS, path.join(home, 'Library')] : [])
   return (full, name) => {
@@ -249,6 +258,8 @@ interface NameQuery {
   extension: string | null
   /** 사용자가 말한 이름이 아니라 모델이 덧붙인 다른 표기(영어 이름)다. 같은 만큼 맞아도 한 단계 아래로 친다 */
   alias?: boolean
+  /** 낱말이 파일의 종류를 가리킬 때("사진" · "동영상") 그 종류의 확장자들. 이름에 그 낱말이 없어도 이 확장자면 맞은 것으로 본다 */
+  kind?: ReadonlySet<string>
 }
 
 /** 쉼표나 | 로 나눈 한 갈래를 낱말과 확장자로 푼다. 견줄 것이 없는 갈래(빈 글 · 기호뿐)는 null */
@@ -272,7 +283,9 @@ function parseQuery(raw: string): NameQuery | null {
     .filter((key) => key !== '')
   if (keys.some((key) => !KIND_WORDS.has(key))) keys = keys.filter((key) => !KIND_WORDS.has(key))
   if (keys.length === 0 && !wildcard) return null
-  return { terms: keys.map((key) => ({ key, roman: romanize(key) })), extension }
+  // "사진" · "사진 파일" · "동영상*" 처럼 종류를 가리키는 말이면 그 종류의 파일도 함께 찾는다 ("사진 파일 모두 찾아줘")
+  const kind = extension === null ? extensionsOfKind(text.replace(/[*?]/g, ' ')) : null
+  return { terms: keys.map((key) => ({ key, roman: romanize(key) })), extension, ...(kind ? { kind: new Set(kind.map((item) => `.${item}`)) } : {}) }
 }
 
 /** 통째로 맞음 · 낱말이 모두 맞음 · 다른 표기(영어 이름)로 맞았을 때 깎는 점수 · 찾은 것으로 치는 가장 낮은 점수 */
@@ -322,8 +335,9 @@ export function nameScorer(rawPattern: string, also = ''): (name: string) => num
     const plain = name.normalize('NFC').toLowerCase().trimEnd()
     const key = nameKey(plain)
     let best = 0
-    for (const { terms, extension, alias } of queries) {
+    for (const { terms, extension, alias, kind } of queries) {
       const penalty = alias ? ALIAS_PENALTY : 0
+      if (kind?.has(path.extname(plain))) best = Math.max(best, ALL_WORDS - penalty)
       if (extension !== null && !plain.endsWith(extension)) continue
       if (terms.length === 0) return ALL_WORDS
       let missed = 0
@@ -371,6 +385,45 @@ export interface SearchOptions {
   home?: string
   /** 같은 이름의 다른 표기 (모델이 적어 준 영어 이름). pattern 이나 이것 가운데 하나만 맞아도 찾는다 */
   also?: string
+}
+
+/** 찾은 것 하나 (크기 · 날짜까지 알아낸 것) */
+interface FoundItem {
+  full: string
+  isDir: boolean
+  size: number
+  when: Date
+}
+
+/**
+ * 찾은 것을 한 줄씩 적는다. 같은 폴더에서 여럿(GROUP_FROM 개 이상)을 찾았으면 폴더 경로는 한 번만 적고 이름만 늘어놓는다.
+ *
+ * 실측(2026-12-28, gemma4:e4b, num_ctx 8192): "다운로드에서 사진 파일 모두 찾아줘" — 찾은 40개를 경로째 한 줄씩 적으니
+ * 결과가 5,536자(약 2,950토큰)였고, 시스템 프롬프트 · 도구 목록(5,211토큰)과 합쳐 컨텍스트가 꽉 차 답을 쓸 자리가 14토큰 남았다.
+ * 답이 "총 43개의 사진 파일(JPG" 에서 끊겼다. 묶어 적으면 같은 목록이 3분의 1 길이다.
+ */
+function describeFound(shown: readonly FoundItem[], now: Date): string[] {
+  const line = (item: FoundItem, label: string): string =>
+    item.isDir ? `[DIR] ${label}  (${formatWhen(item.when, now)})` : `[FILE] ${label}  (${formatSize(item.size)}, ${formatWhen(item.when, now)})`
+  const perFolder = new Map<string, FoundItem[]>()
+  for (const item of shown) {
+    const folder = path.dirname(item.full)
+    perFolder.set(folder, [...(perFolder.get(folder) ?? []), item])
+  }
+  const lines: string[] = []
+  const grouped = new Set<string>()
+  for (const item of shown) {
+    const folder = path.dirname(item.full)
+    const members = perFolder.get(folder) ?? []
+    if (members.length < GROUP_FROM) {
+      lines.push(line(item, item.full))
+    } else if (!grouped.has(folder)) {
+      grouped.add(folder)
+      lines.push(`아래 ${members.length}개는 모두 ${folder} 폴더 안에 있습니다:`)
+      for (const member of members) lines.push(line(member, path.basename(member.full)))
+    }
+  }
+  return lines
 }
 
 /** 낱말이 일부만 맞는 이름은 이만큼만 보여 준다 */
@@ -463,20 +516,28 @@ export async function searchFiles(root: string, pattern: string, options: Search
   detailed.sort((a, b) => b.score - a.score || b.when.getTime() - a.when.getTime())
 
   // 폴더를 먼저 보여 준다. 파일도 있으면 폴더가 자리를 다 차지하지 않게 나눠 준다
-  const room = exact ? limit : Math.min(limit, PARTIAL_LIMIT)
   const folders = detailed.filter((item) => item.isDir)
   const files = detailed.filter((item) => !item.isDir)
-  const folderRoom = Math.max(Math.min(folders.length, Math.ceil(room * FOLDER_SHARE)), room - files.length)
-  const shown = [...folders.slice(0, folderRoom), ...files.slice(0, Math.max(room - Math.min(folders.length, folderRoom), 0))]
+  const pick = (room: number): FoundItem[] => {
+    const folderRoom = Math.max(Math.min(folders.length, Math.ceil(room * FOLDER_SHARE)), room - files.length)
+    return [...folders.slice(0, folderRoom), ...files.slice(0, Math.max(room - Math.min(folders.length, folderRoom), 0))]
+  }
+  // 개수를 따로 정해 주지 않았으면 넉넉히 보여 주되, 글이 길어지면(여러 폴더에 흩어져 경로째 적힌다) 평소 개수까지 줄인다
+  let room = exact ? (options.limit === undefined ? SEARCH_WIDE_LIMIT : limit) : Math.min(limit, PARTIAL_LIMIT)
+  let shown = pick(room)
+  let listed = describeFound(shown, now)
+  while (room > limit && listed.join('\n').length > SEARCH_TEXT_BUDGET) {
+    room = Math.max(limit, room - 10)
+    shown = pick(room)
+    listed = describeFound(shown, now)
+  }
 
   const count = [folders.length > 0 ? `폴더 ${folders.length}개` : '', files.length > 0 ? `파일 ${files.length}개` : ''].filter(Boolean).join(' · ')
   const lines: string[] = []
   if (exact) lines.push(`"${sought}" 찾기: ${root} 아래에서 ${detailed.length}개${cut === 'count' ? ' 이상' : ''} 찾음 (${count})`)
   else if (detailed.length > 0) lines.push(`"${sought}" 찾기: ${root} 아래에 낱말이 모두 든 이름은 없습니다. 낱말 일부만 든 비슷한 이름 ${detailed.length}개 (${count}):`)
   else lines.push(`"${sought}" 찾기: ${root} 아래에서 0개 찾음`)
-  for (const item of shown) {
-    lines.push(item.isDir ? `[DIR] ${item.full}  (${formatWhen(item.when, now)})` : `[FILE] ${item.full}  (${formatSize(item.size)}, ${formatWhen(item.when, now)})`)
-  }
+  lines.push(...listed)
   if (detailed.length > shown.length) lines.push(`… 나머지 ${detailed.length - shown.length}개는 생략했습니다.`)
   if (cut === 'time') lines.push(`시간이 오래 걸려 폴더 ${visited}개까지만 살펴봤습니다. 더 좁은 폴더를 지정해서 다시 찾아보세요.`)
   if (cut === 'count') lines.push('너무 많아서 여기까지만 찾았습니다. 패턴이나 폴더를 좁혀 보세요.')

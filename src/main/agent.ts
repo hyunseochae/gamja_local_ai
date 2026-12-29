@@ -11,9 +11,11 @@ import { describeTool } from '@shared/toolLabels'
 import type { AgentEvent, ApprovalRequest, RunEndReason } from '@shared/types'
 import { buildApprovalRequest } from './approvalView'
 import type { AuditLog } from './audit'
+import { kindMentioned } from './fileKinds'
 import { groundToolCall } from './grounding'
 import type { Guard, ToolCall } from './guard'
 import type { LlmChunk, LlmClient, LlmMessage, LlmTool, LlmToolCall } from './llm'
+import { groundPaths } from './pathHints'
 import { PoliteStream } from './politeness'
 import type { ToolRuntime } from './tools'
 
@@ -198,6 +200,47 @@ export function offersToRead(content: string): boolean {
   return /(읽어|요약해|확인해|열어)\s?(드릴까요|볼까요)\s*[?？]/.test(content)
 }
 
+/**
+ * 사용자가 문서 어딘가에 적혀 있던 내용을 묻는가 ("…라고 적혀 있었지?" · "…였는지 문서에서 찾아줘" · "…에 대한 문서 있어?").
+ * 어느 파일인지 말하지 않은 이런 물음은 문서 내용에서 찾는다 (search_documents).
+ */
+export function asksFromDocuments(userText: string): boolean {
+  return /적혀|적힌|쓰여|쓰인|써\s?있|나와\s?있|나온|담긴|되어\s?있|(라고|다고)\s?(했|되어|적|나와)|(문서|자료)(에서|에|들|\s?중)|(문서|자료)[를을]?\s?(찾아|있어|있나|있니|있었|보여)|(다는|라는|대한|관한|했던)\s?(문서|자료|글)|관련\s?(된\s?)?(문서|자료)|[였었했](지|더라|는지|던가|나)(\s|[?？!.~]|$)/.test(userText)
+}
+
+/**
+ * 사용자가 "문서에 적혀 있던 것"이라고 분명히 말했는가 ("…라고 적혀 있었지?" · "…바뀐다고 했지?" · "…문서에서 찾아줘").
+ * asksFromDocuments 보다 좁다: "어디였지?" 처럼 지난 일을 묻는 말투만으로는 치지 않는다 (세상일을 묻는 말에도 흔하다).
+ */
+export function mentionsDocuments(userText: string): boolean {
+  return /적혀|적힌|쓰여|쓰인|써\s?있|나와\s?있|되어\s?있|(라고|다고)\s?(했|되어|적|나와)|(문서|자료)(에서|에|들|\s?중)|(문서|자료)[를을]?\s?(찾아|있어|있나|있니|있었|보여)|(다는|라는|대한|관한|했던)\s?(문서|자료|글)|관련\s?(된\s?)?(문서|자료)/.test(userText)
+}
+
+/**
+ * 문서에 적힌 내용을 물었는데 웹 검색부터 부른 모델에게 돌려주는 말 (검색은 하지 않는다).
+ * 실측(gemma4:e4b, Windows): "주민세 재산분 이름이 뭐로 바뀐다고 했지?" 에 3번 중 3번, 읽어 둔 입법예고 문서를 두고 웹에서 찾아 답했다.
+ */
+const DOCUMENTS_FIRST_MESSAGE =
+  '[안내] 아직 검색하지 않았습니다. 사용자는 자기 문서에 적혀 있던 내용을 물었습니다. 먼저 search_documents 로 이 컴퓨터의 문서 내용에서 찾으세요. 문서에 없을 때만 web_search 를 다시 부르세요.'
+
+/** 사용자의 말이 특정 파일을 가리키는가 (확장자 · "파일" · 문서 종류). 그런 말은 이름으로 찾아서 읽는 쪽으로 간다 */
+export function pointsAtFile(userText: string): boolean {
+  return /\.[a-z0-9]{2,5}(?![a-z0-9])|파일|폴더|엑셀|워드|피디에프|pdf|ppt|피피티|파워포인트|한글\s?(문서|파일)/i.test(userText)
+}
+
+/**
+ * 문서에 적힌 내용을 물었는데 찾지 않고 되묻는 모델에게 건네는 말.
+ * 실측(gemma4:e4b, Windows): "입찰 기초금액이 얼마였는지 문서에서 찾아줘" 에 "입찰 기초금액이 적힌 문서를 찾아보겠습니다.
+ * 어떤 내용으로 검색해 드릴까요?" 하고 멈췄다 — 찾을 내용은 이미 들었는데도.
+ */
+const DOCUMENT_SEARCH_MESSAGE = `${'(자동 안내)'} 되묻지 않습니다. 사용자는 문서에 적힌 내용을 물었습니다. 사용자가 물은 것을 query 에 그대로 적어 지금 search_documents 를 호출하고, 찾은 대목에 실제로 적힌 내용으로 답하세요. 결과에 답이 없으면 찾지 못했다고 말하세요.`
+
+/** 사실을 묻는 말 ("…언제까지야?" · "…얼마야" · "누가 …") */
+const ASKS_A_FACT = /[?？]|언제|얼마|누가|누구|무엇|뭐라|왜|어떻게|몇\s?(명|개|번|시|일|월|년|장|쪽)/
+
+/** 이름으로 찾지 못하고 그만두려는 모델에게 건네는 말: 내용으로도 찾아보게 한다 */
+const TRY_CONTENT_MESSAGE = `${'(자동 안내)'} 파일 이름으로는 찾지 못했습니다. 그만두지 말고, 사용자가 물은 것을 query 에 적어 지금 search_documents 를 호출해 문서 내용에서 찾아보세요. 거기에도 없으면 찾지 못했다고 말하세요.`
+
 /** 파일의 종류 · 가리키는 말처럼, 이름이 될 수 없는 낱말 */
 const NOT_A_FILE_NAME =
   /^(그|이|저|그거|이거|저거|그것|이것|저것|아까|방금|다시|좀|제발|한글|한글파일|엑셀|엑셀파일|워드|워드파일|pdf|피디에프|ppt|피피티|파워포인트|hwp|hwpx|docx|xlsx|pptx|txt|텍스트|문서|파일|폴더|사진|그림|이미지|내용|요약|전체|전부|안|속)$/i
@@ -249,8 +292,125 @@ const searchNudgeMessage = (root: string, content = false): string =>
  */
 const READ_FOUND_MESSAGE = `${'(자동 안내)'} 사용자는 그 파일의 내용을 물었습니다. 읽어도 되는지 되묻지 말고, 위에서 찾은 것 가운데 사용자가 말한 파일을 지금 read_text_file 로 읽으세요(사진이면 describe_image). 그런 다음 읽은 내용으로 사용자의 물음에 답하세요.`
 
+/**
+ * 사용자가 찾은 것을 빼놓지 말고 보여 달라고 했는가 ("사진 파일 모두 찾아줘" · "전부 보여줘" · "뭐가 있는지 다 알려줘").
+ * 옮기기 · 지우기 · 정리처럼 무언가를 하라는 말은 아니다 — 그때는 목록이 승인 카드에 나온다.
+ */
+export function asksForAll(text: string): boolean {
+  return (
+    /(모두|전부|전체|빠짐없이|싹\s*다|(?:^|\s)다(?=\s))/.test(text) &&
+    /(찾아|보여|알려|말해|나열|적어|뭐가|뭐\s*있|무엇이|어떤|목록|리스트)/.test(text) &&
+    !/(옮겨|옮기|이동|지워|지우|삭제|정리|복사|보내|읽어|요약)/.test(text)
+  )
+}
+
+/** 찾기 · 폴더 보기 결과에 나온 이름들 (묶여서 이름만 적힌 줄과 경로째 적힌 줄 모두) */
+export function namesInListing(result: string): string[] {
+  const names: string[] = []
+  for (const line of result.split('\n')) {
+    const found = /^\[(?:FILE|DIR)\] (.+?) {2}\(/.exec(line)
+    if (found) names.push(found[1].split(/[\\/]/).at(-1) ?? found[1])
+  }
+  return names
+}
+
+/** 모두 보여 달라고 한 물음의 답에 들어 있어야 할 이름들 */
+export interface NamesToList {
+  names: string[]
+  /** 사용자가 종류("사진")를 말해서, 결과 가운데 그 종류의 파일만 추린 것이다 */
+  ofKind: boolean
+}
+
+/**
+ * 결과에 나온 이름 가운데 사용자가 보여 달라고 한 것. 종류를 말했으면("다운로드에 있는 사진 전부 보여줘") 그 종류의 파일만이다 —
+ * 폴더 보기(list_directory)의 결과에는 다른 파일도 섞여 있다. 그 종류가 하나도 없으면 결과 전체를 본다.
+ */
+export function namesToList(userText: string, result: string): NamesToList {
+  const all = namesInListing(result)
+  const extensions = kindMentioned(userText)
+  const ofKind = extensions === null ? [] : all.filter((name) => extensions.includes(name.slice(name.lastIndexOf('.') + 1).toLowerCase()))
+  return ofKind.length > 0 && ofKind.length < all.length ? { names: ofKind, ofKind: true } : { names: all, ofKind: false }
+}
+
+const whatToList = ({ names, ofKind }: NamesToList): string =>
+  ofKind ? `위 결과에 나온 것 가운데 사용자가 말한 종류의 파일 ${names.length}개의 이름을` : `위 결과에 나온 이름 ${names.length}개를`
+
+/** 이름이 이보다 적으면 빼놓았는지 따지지 않는다 (모델이 알아서 다 말한다) */
+const LIST_ALL_FROM = 6
+/** 결과에 나온 이름 가운데 이만큼(비율)은 답에 들어 있어야 빠짐없이 말한 것으로 본다 */
+const LIST_ALL_SHARE = 0.8
+
+/**
+ * 모두 보여 달라고 했는데 몇 개인지만 말하거나 일부만 적은 모델에게 건네는 말.
+ * 실측(2026-12-28, gemma4:e4b): "다운로드에서 사진 파일 모두 찾아줘" 에 43개를 찾고도 "총 43개의 사진 파일을 찾았습니다.
+ * 혹시 이 가운데 보고 싶은 사진이 있으신가요?" 하고 이름을 하나도 적지 않았다 (사용자가 겪은 것은 "40개 있다면서 10개만 보여 줌").
+ */
+const listAllMessage = (listed: NamesToList): string =>
+  `(자동 안내) 사용자는 찾은 것을 모두 보여 달라고 했습니다. 몇 개인지 한 문장으로 말한 다음, ${whatToList(listed)} 하나도 빼지 말고 "- 이름" 꼴로 한 줄에 하나씩 적어 주세요. 경로는 적지 말고 이름만 적으세요. 되묻는 말은 붙이지 마세요.`
+
+/**
+ * 모두 보여 달라고 한 물음의 찾기 · 폴더 보기 결과 끝에 붙여 두는 말. 떠밀기(listAllMessage) 전에 먼저 알려 준다.
+ * 실측(gemma4:e4b): 이 말 없이는 3번 중 3번 개수만 말해서 떠밀어야 했다 (그 답을 걷어 내고 다시 쓰느라 2초쯤 더 걸린다).
+ */
+const listAllHint = (listed: NamesToList): string =>
+  `(안내: 사용자는 모두 보여 달라고 했습니다. 몇 개인지 한 문장으로 말한 다음, ${whatToList(listed)} 하나도 빼지 말고 "- 이름" 꼴로 한 줄에 하나씩 적으세요. 경로는 적지 말고 이름만 적으세요.)`
+
+/** 사용자가 승인 카드에서 거절했을 때 모델에게 돌려주는 말 (대화 기록에 남아, 다음 말을 할 때 모델이 본다) */
+const DENIED_RESULT = '[거절됨] 실행하지 않았습니다. 사용자가 승인 버튼에서 하지 말라고 골랐습니다. 다시 시도하지 마세요.'
+
+/**
+ * 사용자가 승인 카드에서 거절한 뒤에 감자가 하는 말. 모델에게 다시 묻지 않고 이 말로 끝낸다.
+ * (메일은 전과 같이 모델이 답한다 — 보내지 않고 보냈다고 하는 답을 가려내는 길이 따로 있다)
+ *
+ * 실측(2026-12-28, gemma4:e4b): 거절을 모델에게 알리고 답하게 한 23번 가운데 2번은 "…옮기는 작업을 완료했습니다. (시스템 승인 절차를
+ * 거쳤습니다.)" · "'옛문서.doc' 파일은 휴지통으로 이동되었습니다" 라고 하지도 않은 일을 했다고 답했고, 12번은 "다시 시도해 드릴까요?" ·
+ * "제가 대신 승인하고 진행해도 될까요?" 하고 되물었다. 거절을 누른 사람이 지금 이야기하는 사용자라는 것을 모델이 알아보지 못한다.
+ * 거절을 알리는 말을 바꿔 봐도 되묻는 답은 줄지 않았다 (10번 중 8번).
+ */
+const DECLINED_ANSWER = '네, 하지 않았어요.'
+const NOTHING_CHANGED = ' 아무것도 바뀌지 않았습니다.'
+/** 거절한 호출과 한 응답에서 함께 불려서 실행하지 않은 호출에 남기는 말 */
+const NOT_RUN_AFTER_DECLINE = '[중단됨] 실행되지 않았습니다. 사용자가 앞의 작업을 하지 말라고 해서 멈췄습니다.'
+
+const ASKS_FOR_CHANGE =
+  /((옮겨|이동해|이동시켜|지워|삭제해|버려|정리해|바꿔|변경해)\s*(줘|주세요|줄래|주라|주겠|줄\s*수|놔|둬)|휴지통[^.?!\n]{0,6}(보내|넣어)\s*(줘|주세요|줄래)|(옮겨|지워|정리해|바꿔)[.!~\s]*$)/
+
+/** 사용자가 파일을 옮기기 · 지우기 · 정리 · 이름 바꾸기를 해 달라고 했는가 ("…옮겨줘" · "지워 주세요"). 방법을 묻는 말("옮기는 방법 알려줘")은 아니다 */
+export function asksForChange(text: string): boolean {
+  return ASKS_FOR_CHANGE.test(text.trim())
+}
+
+/** 해도 되느냐고 묻는 말 ("휴지통으로 보내 드릴까요?" · "보관 폴더로 옮기면 될까요?" · "진행할까요?") */
+const ASKS_PERMISSION =
+  /(옮길까요|옮겨\s*드릴까요|옮기면\s*될까요|옮겨도\s*(?:될까요|괜찮을까요)|이동(?:할까요|시킬까요|해\s*드릴까요|하면\s*될까요|해도\s*될까요)|지울까요|지워\s*드릴까요|지워도\s*될까요|삭제(?:할까요|해\s*드릴까요|해도\s*될까요)|휴지통[^.?!\n]{0,12}(?:보낼까요|보내\s*드릴까요)|정리(?:할까요|해\s*드릴까요|해도\s*(?:될까요|괜찮을까요))|바꿀까요|바꿔\s*드릴까요|변경(?:할까요|해\s*드릴까요)|진행(?:할까요|해\s*드릴까요|하면\s*될까요|해도\s*(?:될까요|괜찮을까요))|해도\s*(?:될까요|괜찮을까요)|실행할까요|만들까요|만들어\s*드릴까요|생성할까요)/
+/** 스스로 확인할 수 있는 것을 확인해도 되느냐고 묻는 말 ("보관 폴더가 있는지 확인해 드릴까요?") */
+const OFFERS_TO_CHECK = /(확인해|찾아|살펴|검색해|알아)\s*(드릴까요|볼까요)/
+
+/**
+ * 옮기기 · 지우기 · 정리를 해 달라고 한 말에, 그 도구를 부르지 않고 멈춘 답인가. looked: 이 실행에서 도구를 하나라도 써 봤는가.
+ *  - 해도 되느냐 · 확인해 볼까요 하고 되묻는다 — 허락은 승인 카드가 받는다
+ *  - "이제 옮기겠습니다" 하고 예고만 한다 · 도구 결과를 받고 아무 말도 하지 않는다
+ *  - 아무것도 살펴보지 않고 묻는다 ("'회사 폴더'가 어떤 경로인지 알려 주시겠어요?") — 사용자가 이미 말했다
+ * 살펴본 뒤에 고르라고 묻는 말("회의록이 두 개 있어요. 어느 것인가요?")은 멈춘 것이 아니다.
+ *
+ * 실측(2026-12-28, gemma4:e4b): "문서 폴더의 회사 폴더에 있는 파일 전부 바탕화면의 보관 폴더로 옮겨줘" 를 15번 시켜 6번만 move_files 를
+ * 불렀다. 나머지는 "'회사 폴더'가 정확히 어떤 경로인지 알려주시겠어요?"(살펴보기 전) · "보관 폴더가 있는지 확인해 드릴까요?" ·
+ * "…보관 폴더로 옮기면 될까요?" · "이 모든 것을 옮기겠습니다. 파일 4개는 다음과 같습니다: …" 에서 멈췄다.
+ * "다운로드 폴더의 옛문서.doc 지워줘" 에는 4번 중 3번 "휴지통으로 보내 드릴까요?" 하고 멈췄다.
+ */
+export function stallsOnChange(content: string, looked: boolean): boolean {
+  if (content.trim() === '') return looked
+  if (ASKS_PERMISSION.test(content) || OFFERS_TO_CHECK.test(content) || endsWithUnfulfilledIntent(content)) return true
+  return !looked && asksUser(content)
+}
+
+/** 그런 답은 이만큼까지 떠민다. 다른 떠밀기(MAX_NUDGES)와 따로 센다 — 찾아보고 · 살펴보는 데 이미 한두 번 떠밀린 뒤이기 쉽다 */
+const MAX_CHANGE_NUDGES = 2
+
+const CHANGE_GO_AHEAD_MESSAGE = `${'(자동 안내)'} 사용자는 이미 그 일을 해 달라고 했고, 어느 폴더 · 어느 파일인지도 말했습니다. 되묻거나 할 일을 설명하지 말고 지금 도구를 호출하세요. 파일이 어느 폴더에 있는지 모르면 먼저 search_files 로 찾고, 알면 그 일을 하는 도구(여러 파일 옮기기는 move_files, 하나는 move_file, 정리는 organize_files, 지우기는 delete_file)를 호출하세요. "문서 폴더의 회사 폴더" 처럼 말한 곳은 그 폴더의 경로 뒤에 이름을 이어 붙이면 됩니다. 옮겨 넣을 폴더가 없으면 도구가 스스로 만듭니다. 허락은 시스템이 승인 버튼으로 사용자에게 직접 받습니다. 지금은 다른 말 없이 도구만 호출하세요.`
+
 /** 파일의 내용을 가져오는 도구 */
-const READS_CONTENT: ReadonlySet<string> = new Set(['read_text_file', 'read_multiple_files', 'describe_image'])
+const READS_CONTENT: ReadonlySet<string> = new Set(['read_text_file', 'read_multiple_files', 'describe_image', 'search_documents'])
 
 const TEXT_CALL_NUDGE_MESSAGE =
   '(자동 안내) 방금 글로 적은 도구 호출은 실행되지 않았습니다. 아직 아무것도 바뀌지 않았습니다. 호출문을 글로 적지 말고, 지금 실제로 그 도구들을 호출하세요.'
@@ -576,7 +736,7 @@ const MODEL_STAYS_LOADED_MS = 4 * 60 * 1000
 
 /**
  * 답을 쓸 자리로 남겨 두는 토큰: 컨텍스트의 15%, 적어도 1,024 (답 한 번의 상한 maxResponseTokens 를 넘지는 않는다).
- * num_ctx 8192 면 1,229토큰 — 한글로 2,700자쯤이다. 감자의 답은 대개 이보다 짧다.
+ * num_ctx 12288 이면 1,843토큰 — 한글로 4,000자쯤이다 (8192 면 1,229토큰). 감자의 답은 대개 이보다 짧다.
  */
 const RESPONSE_RESERVE_SHARE = 0.15
 const RESPONSE_RESERVE_MIN = 1024
@@ -590,6 +750,10 @@ const TOKENS_PER_REMOVED_CHAR = 0.3
 const STARVED_SHARE = 0.9
 /** 자리가 모자랄 때, 가장 최근 것이 아닌 도구 결과는 이 글자 수까지만 남긴다 */
 const OLD_RESULT_LIMIT = 1000
+/** 방금 받은 도구 결과는 자리가 모자라도 이 글자 수만큼은 남긴다 (이보다 줄이면 답할 거리가 없다) */
+const LATEST_RESULT_FLOOR = 1500
+/** 방금 받은 도구 결과의 뒤쪽을 덜어 냈을 때 끝에 붙이는 말 (모델이 "여기까지만 봤다"고 말할 수 있게) */
+const LATEST_CLIPPED_NOTE = '… (결과가 길어 여기까지만 볼 수 있습니다. 보이지 않는 뒷부분이 더 있습니다.)'
 
 /** 대화 기록의 글자 수 (도구 호출의 인자도 센다) */
 function charsOf(messages: readonly LlmMessage[]): number {
@@ -741,6 +905,25 @@ export class Agent {
       let readNudged = false
       /** 사용자가 파일의 내용을 물었다 (찾기만 하고 멈추면 안 된다) */
       const wantsContent = asksAboutContent(userText)
+      /** 문서 내용으로 찾는 도구를 지금 쓸 수 있는가 / 이 실행에서 이름으로 찾아 봤는가 / 내용으로 찾으라고 이미 떠밀었는가 */
+      const canSearchDocuments = llmTools.some((tool) => tool.function.name === 'search_documents')
+      let searchedByName = false
+      /** 이름으로 찾아서 파일이든 폴더든 하나라도 나왔는가 */
+      let foundByName = false
+      let documentNudged = false
+      /** 모두 보여 달라고 했는가 / 방금 찾거나 살펴본 결과에 나온 이름들 / 빠뜨린 답을 이미 떠밀었는가 */
+      /** 옮기기 · 지우기 · 정리를 해 달라는 말인가 / 그 일을 하는 도구를 불렀는가(거절 · 차단된 것도) / 실제로 바뀐 것이 있는가 / 부르지 않고 멈춘 답을 떠민 횟수 */
+      const wantsChange = asksForChange(userText)
+      let changeAttempted = false
+      let changedSomething = false
+      let changeNudges = 0
+      const wantsAll = asksForAll(userText)
+      let listed: NamesToList = { names: [], ofKind: false }
+      let listNudged = false
+      /** 웹 검색보다 문서를 먼저 보라고 말한 횟수 (두 번까지만 막는다 — 그래도 웹 검색을 고집하면 하게 둔다) */
+      let documentsFirstTold = 0
+      /** 문서 내용에서 이미 찾아 봤는가 (그 뒤에는 웹 검색을 막지 않는다) */
+      let searchedDocuments = false
       /** 바로 앞에서 도구 결과를 모델에게 돌려주었다 */
       let afterTools = false
       const { searchRoot } = this.options
@@ -867,6 +1050,48 @@ export class Agent {
             remember({ role: 'user', content: stall === 'confirm' ? MAIL_GO_AHEAD_MESSAGE : MAIL_WRITE_MESSAGE })
             continue
           }
+          // 옮기기 · 지우기 · 정리를 해 달라고 했는데 그 도구를 부르지 않고 되묻거나 예고만 한다면: 바로 부르게 떠민다.
+          // 되묻는 말은 화면에서 걷어 낸다 (대답을 기다리지 않고 바로 승인 카드가 뜬다).
+          if (wantsChange && !changeAttempted && changeNudges < MAX_CHANGE_NUDGES && stallsOnChange(content, callCount > 0)) {
+            changeNudges++
+            retract('')
+            remember({ role: 'user', content: CHANGE_GO_AHEAD_MESSAGE })
+            continue
+          }
+          // 어느 파일인지 말하지 않고 문서에 적힌 내용을 물었는데 찾지 않고 되묻는다면: 문서 내용에서 찾게 떠민다.
+          if (
+            !documentNudged &&
+            canSearchDocuments &&
+            callCount === 0 &&
+            nudges < MAX_NUDGES &&
+            asksFromDocuments(userText) &&
+            !pointsAtFile(userText) &&
+            // 끝 문장만 보지 않는다: "어떤 지역의 가스 사고 건수를 알고 싶으신가요? 지역을 말씀해주시면 확인해 드릴게요." 처럼 묻고 한마디를 덧붙인다
+            asksUser(content)
+          ) {
+            documentNudged = true
+            nudges++
+            retract('')
+            remember({ role: 'user', content: DOCUMENT_SEARCH_MESSAGE })
+            continue
+          }
+          // 무언가를 물었는데, 이름으로 찾아 하나도 없어서 그만두려 한다면: 내용으로도 찾아보게 한 번 떠민다.
+          // (찾아 달라고만 한 말 — "성적증명서 파일 찾아줘" — 은 이름으로 찾은 결과가 답이다)
+          if (
+            !documentNudged &&
+            canSearchDocuments &&
+            searchedByName &&
+            !foundByName &&
+            !readSomething &&
+            nudges < MAX_NUDGES &&
+            (wantsContent || asksFromDocuments(userText) || ASKS_A_FACT.test(userText))
+          ) {
+            documentNudged = true
+            nudges++
+            retract('')
+            remember({ role: 'user', content: TRY_CONTENT_MESSAGE })
+            continue
+          }
           // 파일을 찾지 않고 어느 폴더에서 찾을지 되묻는다면: 홈 폴더 아래 전체에서 찾게 떠민다 (아직 아무 도구도 쓰지 않았을 때만).
           // 되묻는 말은 화면에서 걷어 낸다: 대답을 기다리지 않고 바로 찾으므로, 남겨 두면 묻고서 제멋대로 한 것처럼 보인다.
           // 내용을 물은 파일이면, 이름이나 있는 곳을 알려 달라는 말도 같은 되물음이다 (이름이 될 낱말은 사용자의 말에서 모델이 고른다).
@@ -891,6 +1116,19 @@ export class Agent {
             retract('')
             remember({ role: 'user', content: READ_FOUND_MESSAGE })
             continue
+          }
+          // 모두 보여 달라고 했는데 이름을 빼놓았다면 (개수만 말하거나 몇 개만 적었다): 빠짐없이 적게 한 번 떠민다.
+          // 쓰다 만 목록은 화면에서 걷어 낸다 (바로 아래에 전체 목록이 다시 나온다).
+          if (!listNudged && wantsAll && listed.names.length >= LIST_ALL_FROM && nudges < MAX_NUDGES) {
+            const answer = content.normalize('NFC')
+            const said = listed.names.filter((name) => answer.includes(name)).length
+            if (said < listed.names.length * LIST_ALL_SHARE) {
+              listNudged = true
+              nudges++
+              retract('')
+              remember({ role: 'user', content: listAllMessage(listed) })
+              continue
+            }
           }
           // 미뤄 둔 쓰기를 다시 부르지 않고 끝내려 한다면 (하지도 않은 일을 했다고 말하게 된다) 한 번 떠민다.
           if (deferredWrite && nudges < MAX_NUDGES && !endsWithQuestion(content)) {
@@ -937,9 +1175,18 @@ export class Agent {
         let readInThisTurn = false
         // 이 응답이 이 PC 의 파일·폴더를 읽는다면, 함께 부른 검색도 그 내용을 본 다음 턴으로 미룬다.
         const readsLocal = calls.some((call) => tools.traitsOf(call.name)?.readOnly === true && !ONLINE_READS.has(call.name))
+        /** 이 응답에서 사용자가 승인 카드로 거절했다 (메일이 아닌 것) */
+        let declined = false
         for (const call of calls) {
           signal.throwIfAborted()
           const traits = tools.traitsOf(call.name)
+          // 하지 말라고 한 뒤에는 함께 불린 나머지 호출도 실행하지 않는다
+          if (declined) {
+            remember({ role: 'tool', content: NOT_RUN_AFTER_DECLINE, tool_name: call.name })
+            continue
+          }
+          // 폴더 만들기는 옮기기 전에 하는 준비라서 치지 않는다 (만들어 놓고 "옮겨도 될까요?" 하고 되묻기도 한다)
+          if (traits && !traits.readOnly && call.name !== 'create_directory') changeAttempted = true
           if (call.name === 'send_email') mailAttempted = true
           if (readInThisTurn && traits && !traits.readOnly) {
             remember({ role: 'tool', content: DEFERRED_MESSAGE, tool_name: call.name })
@@ -950,8 +1197,25 @@ export class Agent {
             remember({ role: 'tool', content: DEFERRED_SEARCH_MESSAGE, tool_name: call.name })
             continue
           }
+          // 사용자가 자기 문서에 적힌 내용을 물었는데 웹 검색부터 하려 한다면: 문서 내용에서 먼저 찾게 한다.
+          // 물은 말이 밖으로 나가기 전에 이 PC 의 문서부터 본다. 문서에서 찾아본 뒤의 웹 검색은 그대로 한다.
+          // 실측(gemma4:e4b): 한 번만 막았더니 3번 중 2번은 곧바로 웹 검색을 다시 불렀다. 두 번까지 막는다.
+          if (call.name === 'web_search' && traits && canSearchDocuments && !searchedDocuments && documentsFirstTold < 2 && mentionsDocuments(userText)) {
+            documentsFirstTold++
+            remember({ role: 'tool', content: DOCUMENTS_FIRST_MESSAGE, tool_name: call.name })
+            continue
+          }
           const result = await this.handleToolCall(runId, `${runId}:t${callCount++}`, call, signal)
-          remember({ role: 'tool', content: result, tool_name: call.name })
+          // 찾거나 살펴본 결과에 나온 이름들: 모두 보여 달라고 했으면 빠짐없이 적으라는 말을 결과 끝에 붙여 둔다
+          const lists = call.name === 'search_files' || call.name === 'list_directory'
+          if (lists) listed = namesToList(userText, result.normalize('NFC'))
+          const hinted = lists && wantsAll && listed.names.length >= LIST_ALL_FROM
+          remember({ role: 'tool', content: hinted ? `${result}\n${listAllHint(listed)}` : result, tool_name: call.name })
+          if (call.name === 'search_files') searchedByName = true
+          if (call.name === 'search_files' && /\[(FILE|DIR)\] /.test(result)) foundByName = true
+          if (call.name === 'search_documents') searchedDocuments = true
+          if (result === DENIED_RESULT && call.name !== 'send_email') declined = true
+          else if (traits && !traits.readOnly && !/^\[(오류|차단됨|거절됨|보류)\]/.test(result)) changedSomething = true
           if (call.name === 'search_files' && result.includes('[FILE] ')) foundFiles = true
           if (READS_CONTENT.has(call.name)) readSomething = true
           if (call.name === 'send_email') {
@@ -963,6 +1227,18 @@ export class Agent {
           }
           if (traits?.readOnly) readInThisTurn = true
           else deferredWrite = false
+        }
+        // 사용자가 승인 카드에서 하지 말라고 했다: 모델에게 다시 묻지 않고, 하지 않았다는 말로 여기서 끝낸다
+        if (declined) {
+          const text = changedSomething ? DECLINED_ANSWER : `${DECLINED_ANSWER}${NOTHING_CHANGED}`
+          const declinedId = `${runId}:m${iteration}d`
+          emit({ type: 'assistant-start', runId, messageId: declinedId })
+          emit({ type: 'token', runId, messageId: declinedId, text })
+          remember({ role: 'assistant', content: text })
+          spoken += `${text}\n`
+          lastAnswer = text
+          finished = true
+          break
         }
         afterTools = true
       }
@@ -1032,6 +1308,8 @@ export class Agent {
     const said = this.userMessages()
     const callName = this.options.callName?.() ?? ''
     call = groundToolCall(call, said, { callName })
+    // "회사 폴더" 라는 말을 그대로 폴더 이름으로 쓴 경로를 바로잡는다 (그런 폴더가 없고 "회사" 폴더가 있을 때만). 고친 경로도 아래에서 가드가 검사한다
+    call = groundPaths(call, { canRead: (target) => guard.canRead(target) })
     // 가드가 경로를 정규화하면(상대 경로 → 절대 경로) 그 인자로 다시 설명을 만든다.
     let description = describeTool(call.name, call.args)
     const base = (): { runId: string; callId: string; tool: string; kind: typeof description.kind; label: string } => ({
@@ -1085,12 +1363,12 @@ export class Agent {
         detail: signal.aborted ? '작업 중단으로 승인 취소' : '사용자 거절'
       })
       signal.throwIfAborted()
-      return '[거절됨] 사용자가 이 작업을 하지 말라고 했습니다. 다시 시도하지 말고, 실행하지 않았다고 짧게 알려 주세요.'
+      return DENIED_RESULT
     }
 
     const { ticket } = authorization
     description = describeTool(call.name, ticket.args)
-    if (announced) emit({ type: 'tool-update', runId, callId, status: 'running' })
+    if (announced) emit({ type: 'tool-update', runId, callId, status: 'running', label: description.label })
     else emit({ type: 'tool-start', ...base(), status: 'running' })
     emit({ type: 'status', runId, text: description.progress })
 
@@ -1132,6 +1410,10 @@ export class Agent {
    * 실측(2026-12-28, gemma4:e4b, num_ctx 8192): 글자 수만 보던 때에는 대화가 길어지자 보내는 글이 8,128~8,180토큰이
    * 되어 답을 쓸 자리가 11~64토큰밖에 남지 않았고, 답이 한두 문장에서 잘린 채 "답이 너무 길어져서 끊었어요" 가 나갔다.
    * 글자 수 기준(numCtx × 1.25자 ≈ 4,300토큰)에 시스템 프롬프트와 도구 목록(약 3,850토큰)을 더하면 컨텍스트가 꽉 찬다.
+   *
+   * 도구가 더 늘어(문서 내용 찾기 · 여러 파일 옮기기) 시스템 프롬프트와 도구 목록이 5,211토큰이 되자, 이번에는 대화가 짧아도
+   * 긴 도구 결과 하나(파일 40개의 찾기 결과 5,536자 ≈ 2,950토큰)로 컨텍스트가 찼다 — 보낸 글 8,178토큰, 답은 14토큰에서 끊겼다.
+   * 덜어 낼 앞의 대화가 없으니, 방금 받은 결과의 뒤쪽을 덜어 내 답을 쓸 자리를 남긴다 (clipLatestToolResult).
    */
   private contextMessages(): LlmMessage[] {
     const system = this.options.systemPrompt()
@@ -1149,7 +1431,47 @@ export class Agent {
     }
     // 지금 하고 있는 일만 남았는데도 넘친다(도구 결과가 여럿 쌓였다): 앞서 본 도구 결과를 줄인다
     if (overflows()) this.clipOldToolResults()
+    // 그래도 넘친다(방금 받은 결과 하나가 자리를 다 차지한다): 그 결과의 뒤쪽을 덜어 낸다
+    if (overflows()) this.clipLatestToolResult(this.excessChars(system.length))
     return [{ role: 'system', content: system }, ...this.history]
+  }
+
+  /** 답을 쓸 자리를 남기려면 보내는 글(시스템 프롬프트 + 대화 기록)에서 몇 글자를 덜어야 하는가 (overflows 와 같은 기준) */
+  private excessChars(systemChars: number): number {
+    const chars = charsOf(this.history)
+    let excess = chars - this.options.historyCharBudget
+    const limit = this.promptTokenLimit()
+    if (limit !== null && this.measured) {
+      const { promptTokens, chars: measured } = this.measured
+      // estimatePromptTokens 가 limit 이 되는 글자 수
+      const fits = limit >= promptTokens ? measured + (limit - promptTokens) / TOKENS_PER_ADDED_CHAR : measured - (promptTokens - limit) / TOKENS_PER_REMOVED_CHAR
+      excess = Math.max(excess, systemChars + chars - fits)
+    }
+    return Math.max(0, Math.ceil(excess))
+  }
+
+  /** 가장 최근의 도구 결과가 대화 기록의 몇 번째인가. 없으면 -1 */
+  private latestToolResult(): number {
+    for (let index = this.history.length - 1; index >= 0; index--) {
+      if (this.history[index].role === 'tool') return index
+    }
+    return -1
+  }
+
+  /**
+   * 가장 최근의 도구 결과에서 뒤쪽 excess 글자를 덜어 낸다 (LATEST_RESULT_FLOOR 자는 남긴다). 줄였으면 참.
+   * 줄이 끝나는 곳에서 끊고, 뒤가 더 있다는 것을 끝에 적는다.
+   */
+  private clipLatestToolResult(excess: number): boolean {
+    const latest = this.latestToolResult()
+    if (latest === -1 || excess <= 0) return false
+    const item = this.history[latest]
+    const keep = Math.max(LATEST_RESULT_FLOOR, item.content.length - excess - LATEST_CLIPPED_NOTE.length - 1)
+    if (keep >= item.content.length) return false
+    const lineEnd = item.content.lastIndexOf('\n', keep)
+    const kept = item.content.slice(0, lineEnd >= keep * 0.7 ? lineEnd : keep)
+    this.history = this.history.map((other, index) => (index === latest ? { ...other, content: `${kept}\n${LATEST_CLIPPED_NOTE}` } : other))
+    return true
   }
 
   /** 보내는 글이 이 토큰 수를 넘으면 답을 쓸 자리가 모자란다. 컨텍스트 크기를 모르면 null */
@@ -1185,13 +1507,7 @@ export class Agent {
 
   /** 가장 최근 것을 뺀 도구 결과를 짧게 줄인다 (이미 답에 쓴 결과다). 줄인 것이 있으면 참 */
   private clipOldToolResults(): boolean {
-    let latest = -1
-    for (let index = this.history.length - 1; index >= 0; index--) {
-      if (this.history[index].role === 'tool') {
-        latest = index
-        break
-      }
-    }
+    const latest = this.latestToolResult()
     let changed = false
     this.history = this.history.map((item, index) => {
       if (item.role !== 'tool' || index === latest || item.content.length <= OLD_RESULT_LIMIT) return item
@@ -1203,7 +1519,7 @@ export class Agent {
 
   /**
    * 답을 쓸 자리가 모자라 답이 끊겼을 때: 지금 하고 있는 일(마지막으로 사용자가 한 말부터)만 남기고 앞의 대화를 덜어 낸다.
-   * 덜어 낸 것이 있으면 참 — 없으면 더 줄일 길이 없다.
+   * 덜어 낼 대화가 없으면 방금 받은 도구 결과를 절반으로 줄인다. 덜어 낸 것이 있으면 참 — 없으면 더 줄일 길이 없다.
    */
   private makeRoom(): boolean {
     const before = charsOf(this.history)
@@ -1217,7 +1533,9 @@ export class Agent {
     }
     if (current > 0) this.history = this.history.slice(current)
     this.clipOldToolResults()
-    return charsOf(this.history) < before
+    if (charsOf(this.history) < before) return true
+    const latest = this.latestToolResult()
+    return latest !== -1 && this.clipLatestToolResult(Math.ceil(this.history[latest].content.length / 2))
   }
 
   /** 중단·오류로 도구 결과가 빠진 호출이 있으면 채워 넣어, 다음 대화에서 기록이 어긋나지 않게 한다. */

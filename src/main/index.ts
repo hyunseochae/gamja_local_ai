@@ -31,10 +31,13 @@ import { loadConfig, writeSeasonOverride, writeUiSetting, writeUserName } from '
 import { createDesktopWindows } from './desktopWindows'
 import { createWorkerReader, DOCUMENT_WORKER_HEAP_MB } from './documentReader'
 import createDocumentWorker from './documentWorker?nodeWorker'
-import { Guard, isInside } from './guard'
+import { defaultMoveBlocked, expandHome, Guard, isInside, normalizeReadBlocked } from './guard'
 import { createHttp } from './internet'
 import { registerIpc } from './ipc'
 import { LinkBook } from './links'
+import { createOllamaEmbedder } from './knowledge/embedder'
+import { KnowledgeBase } from './knowledge/knowledge'
+import { dropIndex } from './knowledge/store'
 import { keepAliveMs, OllamaClient } from './llm'
 import { MailAccountStore } from './mail'
 import { McpManager } from './mcpManager'
@@ -194,6 +197,8 @@ function start(): void {
   const allowedDirectories = config.security.allowedDirectories
   const outputDirectories = config.security.outputDirectories ?? allowedDirectories
   const readEverywhere = config.security.readAccess === 'everywhere'
+  // 옮기기는 읽을 수 있는 곳 안에서만 넓힐 수 있다
+  const moveEverywhere = readEverywhere && config.security.moveAccess === 'everywhere'
   // 사용자가 이름으로 부르는 폴더들의 실제 경로 (OneDrive 로 옮겨진 바탕화면·문서도 올바로 잡힌다)
   const knownFolders = (['desktop', 'documents', 'downloads', 'pictures', 'music', 'videos'] as const).flatMap((name) => {
     try {
@@ -246,6 +251,10 @@ function start(): void {
       outputDirectories,
       readEverywhere,
       readBlocked: config.security.readBlockedPaths,
+      moveEverywhere,
+      // 운영체제 · 프로그램 · 앱 데이터 폴더의 파일은 옮기지 않는다. 홈 폴더 · 바탕화면 · 문서 같은 폴더는 통째로는 옮기지 않는다
+      moveBlocked: normalizeReadBlocked(defaultMoveBlocked(process.platform, home), home),
+      movePinned: normalizeReadBlocked([home, ...knownFolders], home),
       requireApprovalFor: config.security.requireApprovalFor,
       blockedCommands: config.security.blockedCommands,
       internet: {
@@ -290,6 +299,36 @@ function start(): void {
     app.once('before-quit', () => clearInterval(retry))
   })
 
+  // 문서(PDF · 한글 · 오피스)에서 글 뽑기: 문서마다 따로 떨어진 스레드에서 한다 (오래 걸리거나 깨진 파일이 감자를 멈추지 않게)
+  const documents = createWorkerReader((job) => createDocumentWorker({ workerData: job, resourceLimits: { maxOldGenerationSizeMb: DOCUMENT_WORKER_HEAP_MB } }))
+
+  // 문서 색인(내용으로 찾기). 켜져 있으면 뒤에서 문서를 읽어 두고, 꺼져 있으면 남아 있는 색인(문서 글의 사본)을 지운다.
+  const knowledgeDir = path.join(app.getPath('userData'), 'knowledge')
+  let isChatting = (): boolean => false
+  const knowledge =
+    config.knowledge.enabled && !loaded.error
+      ? new KnowledgeBase({
+          dir: knowledgeDir,
+          // 임베딩도 이 PC 의 Ollama 로만 한다 (로컬 전용 원칙)
+          embedder: createOllamaEmbedder({ baseUrl: config.llm.baseUrl, model: config.knowledge.embeddingModel }),
+          roots: () =>
+            config.knowledge.directories.length > 0
+              ? config.knowledge.directories.map((dir) => path.resolve(home, expandHome(dir.trim(), home)))
+              : readEverywhere
+                ? [home]
+                : allowedDirectories,
+          readWalk: (root) => guard.readWalk(root),
+          canRead: (target) => guard.canRead(target),
+          documents,
+          busy: () => isChatting(),
+          platform: process.platform,
+          home,
+          rescanMs: config.knowledge.rescanMinutes * 60_000,
+          log: (line) => console.log(line)
+        })
+      : null
+  if (knowledge === null) dropIndex(knowledgeDir)
+
   const tools = new ToolRegistry(
     guard,
     mcp,
@@ -312,8 +351,10 @@ function start(): void {
         describe: (image, question, signal) => llm.describeImage(image, question, signal),
         shrink: shrinkImage
       },
-      // 문서(PDF · 한글 · 오피스)에서 글 뽑기: 문서마다 따로 떨어진 스레드에서 한다 (오래 걸리거나 깨진 파일이 감자를 멈추지 않게)
-      documents: createWorkerReader((job) => createDocumentWorker({ workerData: job, resourceLimits: { maxOldGenerationSizeMb: DOCUMENT_WORKER_HEAP_MB } }))
+      documents,
+      knowledge: knowledge
+        ? { available: () => knowledge.available(), search: (query, name, signal) => knowledge.search(query, { name }, signal) }
+        : undefined
     })
   )
 
@@ -351,8 +392,10 @@ function start(): void {
         home,
         userName,
         internet,
+        moveEverywhere,
         vision: canSeeImages,
         documents: true,
+        knowledge: knowledge?.available() === true,
         platform: process.platform,
         now: new Date()
       }),
@@ -555,8 +598,12 @@ function start(): void {
 
   app.on('second-instance', openChat)
   window.on('closed', () => agent.abort())
+  // 문서 색인은 사용자가 감자와 이야기하지 않을 때 뒤에서 만든다
+  isChatting = () => agent.busy
+  knowledge?.start()
   app.on('before-quit', () => {
     placement.dispose()
+    knowledge?.stop()
     agent.abort()
     void mcp.stop()
   })

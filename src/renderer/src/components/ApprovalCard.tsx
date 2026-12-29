@@ -1,6 +1,6 @@
 import { motion } from 'framer-motion'
 import { Check, ShieldQuestionMark, TriangleExclamationPoint } from 'lucide-react'
-import { useLayoutEffect, useRef, useState } from 'react'
+import { useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { ApprovalDetail, ApprovalEdits, ApprovalField, ApprovalRequest } from '@shared/types'
 import { TOOL_ICON } from './ToolChip'
 
@@ -16,7 +16,8 @@ const drafts = new Map<string, ApprovalEdits>()
 const MISSING: Record<ApprovalField, string> = {
   from: '어느 계정으로 보낼지 골라 주세요.',
   subject: '제목을 적어 주세요.',
-  body: '보낼 내용을 적어 주세요.'
+  body: '보낼 내용을 적어 주세요.',
+  skip: '옮길 파일을 하나 이상 골라 주세요.'
 }
 
 /** 지금 값으로는 승인할 수 없는 까닭. 승인할 수 있으면 빈 문자열. (가드도 같은 것을 다시 검사한다) */
@@ -120,8 +121,82 @@ function Choice({
   )
 }
 
+/** 뺀 줄 번호들 ("3,7,12") ↔ 집합 */
+const parseSkipped = (value: string): Set<number> => new Set(value === '' ? [] : value.split(',').map(Number).filter((index) => Number.isInteger(index) && index >= 0))
+
+/**
+ * 옮길 파일을 고르는 목록. 처음에는 모두 골라져 있고, 누르면 그 파일을 뺀다.
+ * 목록은 자르지 않는다 (몇백 개여도 칸 안에서 스크롤한다): 무엇이 옮겨지는지 다 보고 승인할 수 있어야 한다.
+ */
+function Pick({
+  detail,
+  value,
+  onChange
+}: {
+  detail: Extract<ApprovalDetail, { kind: 'pick' }>
+  value: string
+  onChange: (value: string) => void
+}): React.JSX.Element {
+  const skipped = useMemo(() => parseSkipped(value), [value])
+  const total = detail.items.length
+  const chosen = detail.items.filter((_, index) => !skipped.has(index)).length
+  const toggle = (index: number): void => {
+    const next = new Set(skipped)
+    if (next.has(index)) next.delete(index)
+    else next.add(index)
+    onChange([...next].sort((a, b) => a - b).join(','))
+  }
+  const LINK = 'border-0 bg-transparent p-0 text-[11px] text-ink-3 underline hover:text-ink disabled:no-underline disabled:opacity-40'
+
+  return (
+    <div>
+      <div className="mb-1 flex items-baseline justify-between gap-2 text-[11px] text-ink-3">
+        <span>
+          {detail.label}
+          <span className="ml-1 font-medium text-accent-deep">
+            {total.toLocaleString('ko-KR')}개 중 {chosen.toLocaleString('ko-KR')}개
+          </span>
+        </span>
+        <span className="flex shrink-0 items-baseline gap-2">
+          <button type="button" onClick={() => onChange('')} disabled={chosen === total} className={LINK}>
+            모두 고르기
+          </button>
+          <button type="button" onClick={() => onChange(detail.items.map((_, index) => index).join(','))} disabled={chosen === 0} className={LINK}>
+            모두 빼기
+          </button>
+        </span>
+      </div>
+      <div role="group" aria-label={detail.label} className="thin-scroll max-h-[176px] overflow-auto rounded-[9px] border border-line bg-white py-[3px]">
+        {detail.items.map((item, index) => {
+          const on = !skipped.has(index)
+          return (
+            <button
+              key={index}
+              type="button"
+              role="checkbox"
+              aria-checked={on}
+              onClick={() => toggle(index)}
+              className="flex w-full items-center gap-2 border-0 bg-transparent px-2 py-[3px] text-left hover:bg-paper-2"
+            >
+              <span className={`flex h-[13px] w-[13px] shrink-0 items-center justify-center rounded-[4px] border ${on ? 'border-accent bg-accent' : 'border-ink-3 bg-white'}`}>
+                {on && <Check size={10} strokeWidth={3.2} className="text-white" />}
+              </span>
+              <span className={`min-w-0 flex-1 truncate text-[11.5px] leading-[1.5] ${on ? 'text-ink' : 'text-ink-3 line-through'}`} title={item.name}>
+                {item.name}
+              </span>
+              {item.note && <span className="max-w-[42%] shrink-0 truncate text-[10.5px] text-ink-3">{item.note}</span>}
+            </button>
+          )
+        })}
+      </div>
+    </div>
+  )
+}
+
 function Detail({ detail, value, onChange }: { detail: ApprovalDetail; value: string; onChange: (value: string) => void }): React.JSX.Element {
   switch (detail.kind) {
+    case 'pick':
+      return <Pick detail={detail} value={value} onChange={onChange} />
     case 'choice':
       return <Choice detail={detail} value={value} onChange={onChange} />
     case 'input':
@@ -195,12 +270,14 @@ interface ApprovalCardProps {
  * 도구 실행 승인 카드 (Human-in-the-Loop).
  * 실행될 내용을 미리 보여 주고, [승인]을 누르기 전까지는 아무것도 실행되지 않는다.
  * 메일은 여기서 제목과 내용을 고칠 수 있고, 계정이 둘 이상이면 어느 계정으로 보낼지 골라야 승인할 수 있다.
+ * 여러 파일을 옮길 때는 옮길 파일을 여기서 고른다 (뺀 파일은 옮기지 않는다).
  */
 export function ApprovalCard({ request, onRespond }: ApprovalCardProps): React.JSX.Element {
   const Icon = TOOL_ICON[request.kind]
   const editable = request.details.filter((detail): detail is Editable => detail.kind === 'choice' || detail.kind === 'input')
+  const pick = request.details.find((detail): detail is Extract<ApprovalDetail, { kind: 'pick' }> => detail.kind === 'pick')
   const [edits, setEdits] = useState<ApprovalEdits>(
-    () => drafts.get(request.requestId) ?? Object.fromEntries(editable.map((detail) => [detail.field, detail.value]))
+    () => drafts.get(request.requestId) ?? { ...Object.fromEntries(editable.map((detail) => [detail.field, detail.value])), ...(pick ? { skip: '' } : {}) }
   )
   const change = (field: ApprovalField, value: string): void => {
     setEdits((current) => {
@@ -209,11 +286,13 @@ export function ApprovalCard({ request, onRespond }: ApprovalCardProps): React.J
       return next
     })
   }
-  const problem = editable.map((detail) => problemOf(detail, edits[detail.field] ?? '')).find((text) => text !== '') ?? ''
+  // 옮길 파일을 모두 뺐으면 승인할 것이 없다
+  const nothingPicked = pick !== undefined && pick.items.every((_, index) => parseSkipped(edits.skip ?? '').has(index))
+  const problem = editable.map((detail) => problemOf(detail, edits[detail.field] ?? '')).find((text) => text !== '') ?? (nothingPicked ? MISSING.skip : '')
   const respond = (approved: boolean): void => {
     if (approved && problem !== '') return
     drafts.delete(request.requestId)
-    onRespond(request.requestId, approved, approved && editable.length > 0 ? edits : undefined)
+    onRespond(request.requestId, approved, approved && (editable.length > 0 || pick !== undefined) ? edits : undefined)
   }
 
   return (
@@ -240,9 +319,9 @@ export function ApprovalCard({ request, onRespond }: ApprovalCardProps): React.J
           <Detail
             key={index}
             detail={detail}
-            value={detail.kind === 'choice' || detail.kind === 'input' ? (edits[detail.field] ?? '') : ''}
+            value={detail.kind === 'choice' || detail.kind === 'input' || detail.kind === 'pick' ? (edits[detail.field] ?? '') : ''}
             onChange={(value) => {
-              if (detail.kind === 'choice' || detail.kind === 'input') change(detail.field, value)
+              if (detail.kind === 'choice' || detail.kind === 'input' || detail.kind === 'pick') change(detail.field, value)
             }}
           />
         ))}

@@ -133,6 +133,8 @@
 }
 .md p {
   margin: 0.45em 0;
+  /* 모델이 한 문단 안에서 줄을 바꿔 적은 것(이름을 한 줄에 하나씩)을 한 줄로 붙이지 않는다 */
+  white-space: pre-line;
 }
 .md ul,
 .md ol {

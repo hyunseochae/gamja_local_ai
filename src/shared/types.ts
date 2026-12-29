@@ -39,12 +39,15 @@ export type ToolKind =
   | 'mail'
   | 'other'
 
-/** 승인 카드에서 사용자가 고를 수 있거나 고칠 수 있는 항목 (지금은 메일뿐이다) */
-export type ApprovalField = 'from' | 'subject' | 'body'
+/**
+ * 승인 카드에서 사용자가 고를 수 있거나 고칠 수 있는 항목.
+ * from · subject · body 는 메일, skip 은 여러 파일을 옮길 때 빼는 파일들(목록의 줄 번호를 쉼표로 이은 글)이다.
+ */
+export type ApprovalField = 'from' | 'subject' | 'body' | 'skip'
 
 /**
  * 승인 카드에서 사용자가 고른 것 · 고친 것. 없는 항목은 카드에 보인 그대로다.
- * 승인과 함께 Main 으로 가고, 가드가 다시 검사한 뒤에 실행 티켓에 담긴다 (guard.ts 의 reviseEmail).
+ * 승인과 함께 Main 으로 가고, 가드가 다시 검사한 뒤에 실행 티켓에 담긴다 (guard.ts 의 reviseEmail · reviseMoves).
  */
 export type ApprovalEdits = Partial<Record<ApprovalField, string>>
 
@@ -59,6 +62,11 @@ export type ApprovalDetail =
   | { kind: 'choice'; field: ApprovalField; label: string; options: string[]; value: string }
   /** 사용자가 승인하기 전에 고칠 수 있는 글 (메일 제목 · 본문). 잘리지 않은 전체를 담는다 */
   | { kind: 'input'; field: ApprovalField; label: string; value: string; multiline: boolean; max: number }
+  /**
+   * 사용자가 승인하기 전에 하나씩 넣고 뺄 수 있는 목록 (옮길 파일들). 처음에는 모두 골라져 있다.
+   * 뺀 줄의 번호가 field(skip)로 돌아가고, 가드가 그 줄을 계획에서 덜어 낸다. 목록은 자르지 않고 전부 담는다.
+   */
+  | { kind: 'pick'; field: 'skip'; label: string; items: { name: string; note?: string }[] }
 
 /** 채팅창 승인 카드에 그릴 내용. Main 이 만들어 Renderer 로 보낸다. */
 export interface ApprovalRequest {
@@ -85,7 +93,8 @@ export type AgentEvent =
   /** 이미 보여 준 답의 글을 바꾼다 (모델이 본문에 적어 넣은 도구 호출을 걷어 낼 때). 빈 글이면 그 말풍선을 없앤다 */
   | { type: 'assistant-replace'; runId: string; messageId: string; text: string }
   | { type: 'tool-start'; runId: string; callId: string; tool: string; kind: ToolKind; label: string; status: ToolStatus }
-  | { type: 'tool-update'; runId: string; callId: string; status: ToolStatus }
+  /** label: 승인 카드에서 고친 것(옮길 파일을 몇 개 뺐다 · 메일 제목을 고쳤다)이 있으면 그에 맞춘 이름표 */
+  | { type: 'tool-update'; runId: string; callId: string; status: ToolStatus; label?: string }
   | { type: 'tool-end'; runId: string; callId: string; status: ToolStatus; result: string }
   /** message: 끝나면서 사용자에게 알릴 말. reason 이 done 인데 message 가 있으면 답을 바로잡는 경고다 (예: 메일이 나가지 않았다) */
   | { type: 'run-end'; runId: string; reason: RunEndReason; message?: string }

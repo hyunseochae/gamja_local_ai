@@ -110,17 +110,17 @@ describe('폴더 살펴보기 (내장 list_directory)', () => {
   })
 
   it('파일이 많아도 정해진 개수만 보여 주고, 종류별 개수를 요약한다', async () => {
-    for (let i = 0; i < 70; i++) touch(`doc-${String(i).padStart(2, '0')}.pdf`, null)
+    for (let i = 0; i < 170; i++) touch(`doc-${String(i).padStart(3, '0')}.pdf`, null)
     for (let i = 0; i < 5; i++) touch(`pic-${i}.JPG`, null)
     touch('desktop.ini', null)
     touch('.DS_Store', null)
     touch('.localized', null, '')
 
     const result = await listDirectory(dir, null, now)
-    expect(result.text).toContain('전체: 파일 75개, 폴더 0개')
-    expect(result.text).toContain('파일 종류: .pdf 70개, .jpg 5개')
-    expect(result.text.match(/\[FILE\]/g)).toHaveLength(40)
-    expect(result.text).toContain('더 오래된 35개는 생략했습니다')
+    expect(result.text).toContain('전체: 파일 175개, 폴더 0개')
+    expect(result.text).toContain('파일 종류: .pdf 170개, .jpg 5개')
+    expect(result.text.match(/\[FILE\]/g)).toHaveLength(100)
+    expect(result.text).toContain('더 오래된 75개는 생략했습니다')
     expect(result.text).not.toContain('desktop.ini')
     expect(result.text).not.toContain('.DS_Store')
     expect(result.text).not.toContain('.localized')
